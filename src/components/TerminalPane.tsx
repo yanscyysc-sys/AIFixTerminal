@@ -21,6 +21,7 @@ import {
   Download,
   Folder,
   Loader2,
+  RefreshCw,
   Search,
   Settings,
   Sparkles,
@@ -34,6 +35,8 @@ export interface TerminalPaneHandle {
   saveOutput: (sessionId?: string) => Promise<void>;
   openSearch: (initialText?: string) => void;
   clearBuffer: (sessionId?: string) => void;
+  writeLocal: (sessionId: string, data: string) => void;
+  getBufferText: (sessionId?: string) => string;
 }
 
 interface SuggestItem {
@@ -127,6 +130,12 @@ interface Props {
   onUpdateTerminalAppearance: (patch: Partial<TerminalAppearance>) => Promise<void>;
   onOpenAppearanceSettings: () => void;
   onAfterCommandExecuted: () => void;
+  onStopConnect: (sessionId: string) => void;
+  onRetryReconnectNow: (sessionId: string) => void;
+  onRestartSession: (sessionId: string) => void;
+  onCloseSession: (sessionId: string) => void;
+  onEditSessionConfig: (sessionId: string) => void;
+  hasOpenModal?: boolean;
   onToast: (msg: string, tone?: 'info' | 'success' | 'warning' | 'error') => void;
   externalFillText: { text: string; seq: number } | null;
 }
@@ -299,6 +308,12 @@ export const TerminalPane = forwardRef<TerminalPaneHandle, Props>(({
   onUpdateTerminalAppearance,
   onOpenAppearanceSettings,
   onAfterCommandExecuted,
+  onStopConnect,
+  onRetryReconnectNow,
+  onRestartSession,
+  onCloseSession,
+  onEditSessionConfig,
+  hasOpenModal = false,
   onToast,
   externalFillText
 }, ref) => {
@@ -306,6 +321,7 @@ export const TerminalPane = forwardRef<TerminalPaneHandle, Props>(({
   const terminalsRef = useRef<
     Map<string, { term: Terminal; fit: FitAddon; search: SearchAddon; container: HTMLDivElement }>
   >(new Map());
+  const pendingWritesRef = useRef<Map<string, Array<{ kind: 'ssh' | 'local'; data: string }>>>(new Map());
   const suggestListRef = useRef<HTMLDivElement | null>(null);
   const inlineInputRef = useRef<HTMLInputElement | null>(null);
   const searchInputRef = useRef<HTMLInputElement | null>(null);
@@ -333,6 +349,8 @@ export const TerminalPane = forwardRef<TerminalPaneHandle, Props>(({
 
   // Terminal right-click context menu state
   const [termCtxMenu, setTermCtxMenu] = useState<{ x: number; y: number; selectedText: string } | null>(null);
+  // Live clock for non-blocking connecting elapsed / reconnecting countdown
+  const [statusNowTs, setStatusNowTs] = useState(() => Date.now());
 
   const bgColor = terminalAppearance?.backgroundColor || DEFAULT_TERMINAL_BG;
   const aiCardBg = terminalAppearance?.aiCardBg || DEFAULT_AI_CARD_BG;
@@ -358,6 +376,8 @@ export const TerminalPane = forwardRef<TerminalPaneHandle, Props>(({
   const historyBrowseModeRef = useRef(false);
   const onRecordHistoryRef = useRef(onRecordHistory);
   const onAfterCommandExecutedRef = useRef(onAfterCommandExecuted);
+  const onRestartSessionRef = useRef(onRestartSession);
+  const onCloseSessionRef = useRef(onCloseSession);
   const onToastRef = useRef(onToast);
 
   const remoteBinsSet = useMemo(() => new Set(session?.remoteBins || []), [session?.remoteBins]);
@@ -373,6 +393,8 @@ export const TerminalPane = forwardRef<TerminalPaneHandle, Props>(({
   inlineComposeRef.current = inlineCompose;
   onRecordHistoryRef.current = onRecordHistory;
   onAfterCommandExecutedRef.current = onAfterCommandExecuted;
+  onRestartSessionRef.current = onRestartSession;
+  onCloseSessionRef.current = onCloseSession;
   onToastRef.current = onToast;
   remoteBinsSetRef.current = remoteBinsSet;
 
@@ -631,6 +653,10 @@ export const TerminalPane = forwardRef<TerminalPaneHandle, Props>(({
             scheduleSyncFromTerm(sessionId);
           }
         });
+      } else {
+        const queue = pendingWritesRef.current.get(sessionId) || [];
+        queue.push({ kind: 'ssh', data });
+        pendingWritesRef.current.set(sessionId, queue);
       }
     });
     return () => off();
@@ -676,7 +702,21 @@ export const TerminalPane = forwardRef<TerminalPaneHandle, Props>(({
         terminalsRef.current.delete(sid);
       }
     }
+    for (const sid of Array.from(pendingWritesRef.current.keys())) {
+      if (!alive.has(sid)) {
+        pendingWritesRef.current.delete(sid);
+      }
+    }
   }, [openSessionIds]);
+
+  // Live 300ms ticker while active tab is connecting or reconnecting
+  const activeStatus = session?.status;
+  useEffect(() => {
+    if (activeStatus !== 'connecting' && activeStatus !== 'reconnecting') return;
+    setStatusNowTs(Date.now());
+    const t = window.setInterval(() => setStatusNowTs(Date.now()), 300);
+    return () => window.clearInterval(t);
+  }, [activeStatus, session?.id]);
 
   // Close terminal right-click menu on outside click
   useEffect(() => {
@@ -780,6 +820,27 @@ export const TerminalPane = forwardRef<TerminalPaneHandle, Props>(({
     }
   }, []);
 
+  const handleSaveTerminalOutputRef = useRef(handleSaveTerminalOutput);
+  handleSaveTerminalOutputRef.current = handleSaveTerminalOutput;
+
+  const writeLocalToTerminal = useCallback((targetSid: string, data: string) => {
+    const inst = terminalsRef.current.get(targetSid);
+    if (inst) {
+      inst.term.write(data);
+    } else {
+      const queue = pendingWritesRef.current.get(targetSid) || [];
+      queue.push({ kind: 'local', data });
+      pendingWritesRef.current.set(targetSid, queue);
+    }
+  }, []);
+
+  const getTerminalBufferText = useCallback((targetSid?: string): string => {
+    const sid = targetSid || sessionRef.current?.id;
+    if (!sid) return '';
+    const inst = terminalsRef.current.get(sid);
+    return inst ? extractTerminalFullText(inst.term) : '';
+  }, []);
+
   const handleClearTerminalBuffer = useCallback(
     (targetSid?: string) => {
       const sid = targetSid || sessionRef.current?.id;
@@ -855,9 +916,11 @@ export const TerminalPane = forwardRef<TerminalPaneHandle, Props>(({
     () => ({
       saveOutput: handleSaveTerminalOutput,
       openSearch: openSearchBar,
-      clearBuffer: handleClearTerminalBuffer
+      clearBuffer: handleClearTerminalBuffer,
+      writeLocal: writeLocalToTerminal,
+      getBufferText: getTerminalBufferText
     }),
-    [handleSaveTerminalOutput, openSearchBar, handleClearTerminalBuffer]
+    [handleSaveTerminalOutput, openSearchBar, handleClearTerminalBuffer, writeLocalToTerminal, getTerminalBufferText]
   );
 
   // Reset transient overlays when switching or closing active session
@@ -996,6 +1059,37 @@ export const TerminalPane = forwardRef<TerminalPaneHandle, Props>(({
           return false;
         }
 
+        // MobaXterm-style stopped session hotkeys: R = restart, Enter = close tab, S = save output
+        const curStatus = sessionRef.current?.status;
+        if (curStatus === 'stopped') {
+          if (!e.ctrlKey && !e.altKey && !e.metaKey) {
+            if (lowerKey === 'r') {
+              e.preventDefault();
+              e.stopPropagation();
+              onRestartSessionRef.current(sid);
+              return false;
+            }
+            if (e.key === 'Enter') {
+              e.preventDefault();
+              e.stopPropagation();
+              onCloseSessionRef.current(sid);
+              return false;
+            }
+            if (lowerKey === 's') {
+              e.preventDefault();
+              e.stopPropagation();
+              handleSaveTerminalOutputRef.current(sid);
+              return false;
+            }
+          }
+          return false;
+        }
+
+        // While connecting or reconnecting, block regular typing to dead/unready PTY
+        if (curStatus === 'connecting' || curStatus === 'reconnecting') {
+          return false;
+        }
+
         // Never interfere with autocomplete/AI inside fullscreen TUI apps (vim, top, htop, less...)
         if (term.buffer.active.type === 'alternate') return true;
 
@@ -1089,6 +1183,10 @@ export const TerminalPane = forwardRef<TerminalPaneHandle, Props>(({
       term.onData((data) => {
         // Double-lock: never leak ^C (\x03) to remote PTY right after a Ctrl+C selection copy!
         if (data === '\x03' && Date.now() < suppressCtrlCKeyUntil) return;
+        // Never write to PTY when session is not actively connected
+        if (!sessionRef.current || sessionRef.current.id !== sid || sessionRef.current.status !== 'connected') {
+          return;
+        }
 
         // Seamless Chinese / CJK inline input right at the terminal cursor!
         // Ensures 100% native Windows Pinyin/Wubi/Sogou IME support even on embedded Buildroot/BusyBox
@@ -1151,6 +1249,19 @@ export const TerminalPane = forwardRef<TerminalPaneHandle, Props>(({
 
       inst = { term, fit, search, container };
       terminalsRef.current.set(session.id, inst);
+      // Flush any buffered SSH output or local ANSI prompts received before xterm mounted
+      const queued = pendingWritesRef.current.get(session.id);
+      if (queued && queued.length > 0) {
+        pendingWritesRef.current.delete(session.id);
+        for (const chunk of queued) {
+          if (chunk.kind === 'ssh') {
+            const isAlt = term.buffer.active.type === 'alternate';
+            term.write(enhancePlainTerminalOutput(chunk.data, isAlt));
+          } else {
+            term.write(chunk.data);
+          }
+        }
+      }
       setTimeout(() => {
         if (!inlineComposeRef.current) term.focus();
       }, 80);
@@ -1177,6 +1288,23 @@ export const TerminalPane = forwardRef<TerminalPaneHandle, Props>(({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [session?.id]);
 
+  // Sync PTY window size & focus whenever an existing tab finishes connecting/reconnecting
+  useEffect(() => {
+    if (!session || session.status !== 'connected') return;
+    const inst = terminalsRef.current.get(session.id);
+    if (!inst) return;
+    const t = window.setTimeout(() => {
+      try {
+        inst.fit.fit();
+        window.aiterm.sshResize(session.id, inst.term.cols, inst.term.rows);
+        if (!inlineComposeRef.current) inst.term.focus();
+      } catch {
+        // ignore
+      }
+    }, 60);
+    return () => window.clearTimeout(t);
+  }, [session?.id, session?.status]);
+
   const handleExecuteAiCard = useCallback(() => {
     const card = aiCardRef.current;
     const s = sessionRef.current;
@@ -1191,6 +1319,34 @@ export const TerminalPane = forwardRef<TerminalPaneHandle, Props>(({
       focusActiveTerminal();
     }, 650);
   }, [editCmdVal, focusActiveTerminal, sendRawCommand]);
+
+  // Fallback window keydown listener for stopped session (works even when focus is outside xterm textarea)
+  useEffect(() => {
+    if (!session || session.status !== 'stopped' || hasOpenModal || searchOpen || cmdToolOpen) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.defaultPrevented || e.isComposing || e.ctrlKey || e.altKey || e.metaKey) return;
+      const target = e.target as HTMLElement | null;
+      if (target) {
+        // xterm's own helper textarea is already handled by attachCustomKeyEventHandler
+        if (target.classList?.contains('xterm-helper-textarea')) return;
+        const tag = target.tagName;
+        if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || target.isContentEditable) return;
+      }
+      const lower = (e.key || '').toLowerCase();
+      if (lower === 'r') {
+        e.preventDefault();
+        onRestartSessionRef.current(session.id);
+      } else if (e.key === 'Enter') {
+        e.preventDefault();
+        onCloseSessionRef.current(session.id);
+      } else if (lower === 's') {
+        e.preventDefault();
+        handleSaveTerminalOutputRef.current(session.id);
+      }
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [session?.id, session?.status, hasOpenModal, searchOpen, cmdToolOpen]);
 
   // Global hotkeys for active pending AI card (Ctrl+Enter / Ctrl+E / Ctrl+Backspace / Esc)
   useEffect(() => {
@@ -1416,6 +1572,153 @@ export const TerminalPane = forwardRef<TerminalPaneHandle, Props>(({
           }}
           className={session ? 'relative z-10 w-full h-full' : 'hidden'}
         />
+
+        {/* In-Tab Non-Blocking Connection Status UI (NEVER covers TitleBar or other tabs!) */}
+        {session && session.status === 'connecting' && (() => {
+          const timeoutSec = Math.max(1, session.connectTimeoutSec || 60);
+          const elapsedSec = Math.max(0, Math.floor((statusNowTs - (session.connectStartedAt || statusNowTs)) / 1000));
+          const pct = Math.min(100, Math.max(8, (elapsedSec / timeoutSec) * 100));
+          const protoLabel =
+            session.connectionType === 'serial'
+              ? 'SERIAL'
+              : (session.fileProtocol || 'sftp').toUpperCase();
+          const targetLabel =
+            session.connectionType === 'serial'
+              ? `${session.serialConfig?.serialPort || session.host} @ ${session.serialConfig?.baudRate || session.port} bps`
+              : `${session.username}@${session.host}:${session.port}`;
+          return (
+            <div
+              data-testid="tab-connecting-card"
+              className="absolute inset-0 z-20 flex items-center justify-center p-4 pointer-events-none"
+            >
+              <div className="pointer-events-auto w-full max-w-sm rounded-xl bg-[#1b1d23] border border-[#323642] shadow-[0_18px_50px_rgba(0,0,0,0.75)] p-5 space-y-4">
+                <div className="flex items-start gap-3">
+                  <div className="w-9 h-9 rounded-lg bg-[#3b82f6]/15 border border-[#3b82f6]/40 flex items-center justify-center shrink-0">
+                    <Loader2 className="w-4 h-4 text-[#60a5fa] animate-spin" />
+                  </div>
+                  <div className="min-w-0 flex-1">
+                    <div className="text-[13px] font-semibold text-[#eceef1] truncate">
+                      正在连接 · {session.name}
+                    </div>
+                    <div className="text-[11px] font-mono text-[#9a9fa8] mt-0.5 truncate">{targetLabel}</div>
+                    <div className="flex items-center gap-2 mt-1.5 text-[11px] text-[#7a808c]">
+                      <span className="px-1.5 py-0.5 rounded bg-[#141518] border border-[#26282e] font-mono text-[10px] text-[#93c5fd]">
+                        {protoLabel}
+                      </span>
+                      <span className="font-mono tabular-nums">
+                        已耗时 {elapsedSec}s / 超时上限 {timeoutSec}s
+                      </span>
+                    </div>
+                  </div>
+                </div>
+
+                <div className="h-1.5 w-full rounded-full bg-[#121317] overflow-hidden border border-[#26282e]">
+                  <div
+                    className="h-full bg-[#3b82f6] transition-all duration-300"
+                    style={{ width: `${pct}%` }}
+                  />
+                </div>
+
+                <div className="flex items-center justify-between gap-2 pt-1">
+                  <span className="text-[11px] text-[#7a808c]">后台连接中，可随时切换其他页签</span>
+                  <button
+                    type="button"
+                    onClick={() => onStopConnect(session.id)}
+                    className="px-3.5 py-1.5 rounded-lg border border-[#ef4444]/60 bg-[#ef4444]/15 hover:bg-[#ef4444]/25 text-[#fca5a5] hover:text-white text-xs font-medium transition-colors shrink-0"
+                  >
+                    停止连接
+                  </button>
+                </div>
+              </div>
+            </div>
+          );
+        })()}
+
+        {session && session.status === 'reconnecting' && (() => {
+          const remainingSec = Math.max(
+            0,
+            Math.ceil(((session.reconnectDeadlineAt || statusNowTs) - statusNowTs) / 1000)
+          );
+          const attempt = session.reconnectAttempt || 1;
+          return (
+            <div
+              data-testid="tab-reconnecting-bar"
+              className="absolute top-2.5 left-3 right-3 z-20 flex flex-wrap items-center justify-between gap-2.5 px-3 py-2 rounded-lg bg-[#1d1f27]/95 border border-[#f59e0b]/45 shadow-[0_10px_28px_rgba(0,0,0,0.65)] text-xs"
+            >
+              <div className="flex items-center gap-2 min-w-0">
+                <Loader2 className="w-3.5 h-3.5 text-[#f59e0b] animate-spin shrink-0" />
+                <span className="text-[#fde68a] font-medium truncate">
+                  连接已中断，正在后台自动重连（第 {attempt} 次 · 剩余 {remainingSec}s）
+                </span>
+              </div>
+              <div className="flex items-center gap-1.5 shrink-0">
+                <button
+                  type="button"
+                  onClick={() => onRetryReconnectNow(session.id)}
+                  className="px-2.5 py-1 rounded-md border border-[#f59e0b]/45 bg-[#f59e0b]/15 hover:bg-[#f59e0b]/25 text-[#fde68a] hover:text-white text-[11px] font-medium flex items-center gap-1 transition-colors"
+                >
+                  <RefreshCw className="w-3 h-3" />
+                  <span>立即重试</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => onStopConnect(session.id)}
+                  className="px-2.5 py-1 rounded-md border border-[#ef4444]/50 bg-[#ef4444]/15 hover:bg-[#ef4444]/25 text-[#fca5a5] hover:text-white text-[11px] font-medium transition-colors"
+                >
+                  停止重连
+                </button>
+              </div>
+            </div>
+          );
+        })()}
+
+        {session && session.status === 'stopped' && (
+          <div
+            data-testid="tab-stopped-bar"
+            className="absolute top-2.5 left-3 right-3 z-20 flex flex-wrap items-center justify-between gap-2 px-3 py-1.5 rounded-lg bg-[#1b1d24]/95 border border-[#ef4444]/40 shadow-[0_10px_28px_rgba(0,0,0,0.65)] text-xs"
+          >
+            <div className="flex items-center gap-2 min-w-0">
+              <span className="w-2 h-2 rounded-full bg-[#ef4444] shrink-0" />
+              <span className="text-[#fca5a5] font-medium shrink-0">连接已停止</span>
+              {session.statusMessage && (
+                <span className="text-[11px] text-[#9a9fa8] font-mono truncate" title={session.statusMessage}>
+                  · {session.statusMessage}
+                </span>
+              )}
+            </div>
+            <div className="flex items-center gap-1.5 shrink-0">
+              <button
+                type="button"
+                onClick={() => onRestartSession(session.id)}
+                className="px-2.5 py-1 rounded-md bg-[#2ea043] hover:bg-[#3fb950] text-white text-[11px] font-medium flex items-center gap-1 transition-colors"
+              >
+                <RefreshCw className="w-3 h-3" />
+                <span>按 R 重新连接</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => onEditSessionConfig(session.id)}
+                className="px-2.5 py-1 rounded-md border border-[#323642] bg-[#22252f] hover:bg-[#2a2e3a] text-[#d8dce3] hover:text-white text-[11px] transition-colors"
+              >
+                修改配置
+              </button>
+              <button
+                type="button"
+                onClick={() => handleSaveTerminalOutput(session.id)}
+                className="px-2.5 py-1 rounded-md border border-[#323642] bg-[#22252f] hover:bg-[#2a2e3a] text-[#d8dce3] hover:text-white text-[11px] transition-colors"
+              >
+                保存输出 (S)
+              </button>
+              <button
+                type="button"
+                onClick={() => onCloseSession(session.id)}
+                className="px-2.5 py-1 rounded-md border border-[#ef4444]/40 bg-[#ef4444]/12 hover:bg-[#ef4444]/25 text-[#fca5a5] hover:text-white text-[11px] transition-colors"
+              >
+                关闭页签 (Enter)
+              </button>
+            </div>
+          </div>
+        )}
 
         {/* Floating Top-Right Search Bar with Full-Window Match Highlight (Ctrl+Shift+F) */}
         {session && searchOpen && (

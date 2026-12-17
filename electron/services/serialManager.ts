@@ -22,6 +22,7 @@ interface SerialSessionState {
   opts: SerialConnectOptions;
   proc: ChildProcessWithoutNullStreams;
   connected: boolean;
+  closingManually?: boolean;
   recentOutput: string;
 }
 
@@ -251,10 +252,10 @@ try {
     });
 
     proc.on('exit', () => {
-      if (state.connected) {
+      if (state.connected && !state.closingManually) {
         state.connected = false;
         this.sessions.delete(opts.sessionId);
-        this.emit('closed', { sessionId: opts.sessionId });
+        this.emit('closed', { sessionId: opts.sessionId, reason: `串口 ${com} 连接已断开` });
       }
     });
 
@@ -281,6 +282,7 @@ try {
   disconnect(sessionId: string): void {
     const state = this.sessions.get(sessionId);
     if (!state) return;
+    state.closingManually = true;
     state.connected = false;
     this.sessions.delete(sessionId);
     try {

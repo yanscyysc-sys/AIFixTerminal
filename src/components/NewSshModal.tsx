@@ -17,6 +17,7 @@ interface Props {
   passwordTemplates?: PasswordTemplate[];
   defaultFolderId?: string | null;
   defaultConnectionType?: ConnectionType;
+  defaultAutoReconnectSec?: number;
   editOnly?: boolean;
   connecting: boolean;
   errorMsg: string | null;
@@ -37,6 +38,7 @@ export const NewSshModal: React.FC<Props> = ({
   passwordTemplates = [],
   defaultFolderId = null,
   defaultConnectionType = 'ssh',
+  defaultAutoReconnectSec = 30,
   editOnly = false,
   connecting,
   errorMsg,
@@ -59,6 +61,7 @@ export const NewSshModal: React.FC<Props> = ({
   const [host, setHost] = useState('');
   const [port, setPort] = useState('22');
   const [connectTimeoutSec, setConnectTimeoutSec] = useState('60');
+  const [autoReconnectSec, setAutoReconnectSec] = useState(String(defaultAutoReconnectSec));
   const [username, setUsername] = useState('root');
   const [authType, setAuthType] = useState<'password' | 'privateKey'>('password');
   const [password, setPassword] = useState('');
@@ -108,6 +111,13 @@ export const NewSshModal: React.FC<Props> = ({
         setHost(initialHost.host);
         setPort(String(initialHost.port || 22));
         setConnectTimeoutSec(String(initialHost.connectTimeoutSec || 60));
+        setAutoReconnectSec(
+          String(
+            typeof initialHost.autoReconnectSec === 'number'
+              ? initialHost.autoReconnectSec
+              : defaultAutoReconnectSec
+          )
+        );
         setUsername(initialHost.username);
         setAuthType(initialHost.authType || 'password');
         setPassword(initialHost.password || '');
@@ -133,6 +143,7 @@ export const NewSshModal: React.FC<Props> = ({
         setHost('');
         setPort('22');
         setConnectTimeoutSec('60');
+        setAutoReconnectSec(String(defaultAutoReconnectSec));
         setUsername('root');
         setAuthType('password');
         setPassword('');
@@ -154,7 +165,7 @@ export const NewSshModal: React.FC<Props> = ({
         if (defaultConnectionType === 'serial') refreshSerialPorts(true);
       }
     }
-  }, [open, initialHost, defaultFolderId, defaultConnectionType, refreshSerialPorts]);
+  }, [open, initialHost, defaultFolderId, defaultConnectionType, defaultAutoReconnectSec, refreshSerialPorts]);
 
   if (!open) return null;
 
@@ -162,12 +173,16 @@ export const NewSshModal: React.FC<Props> = ({
     if (connType === 'serial') {
       const cleanCom = serialPort.trim().toUpperCase() || 'COM1';
       const parsedBaud = parseInt(baudRate, 10) || 115200;
+      const parsedReconnect = parseInt(autoReconnectSec, 10);
       return {
         id: initialHost?.id || `serial-${Date.now()}`,
         name: name.trim() || `${cleanCom} (${parsedBaud})`,
         connectionType: 'serial',
         host: cleanCom,
         port: parsedBaud,
+        autoReconnectSec: Number.isFinite(parsedReconnect)
+          ? Math.max(0, Math.min(300, parsedReconnect))
+          : defaultAutoReconnectSec,
         username: `${dataBits}-${parity === 'none' ? 'N' : parity[0].toUpperCase()}-${stopBits}`,
         authType: 'password',
         serialPort: cleanCom,
@@ -181,6 +196,7 @@ export const NewSshModal: React.FC<Props> = ({
       };
     }
 
+    const parsedReconnect = parseInt(autoReconnectSec, 10);
     return {
       id: initialHost?.id || `host-${Date.now()}`,
       name: name.trim() || `${username.trim()}@${host.trim()}`,
@@ -188,6 +204,9 @@ export const NewSshModal: React.FC<Props> = ({
       host: host.trim(),
       port: parseInt(port, 10) || 22,
       connectTimeoutSec: Math.max(5, Math.min(300, parseInt(connectTimeoutSec, 10) || 60)),
+      autoReconnectSec: Number.isFinite(parsedReconnect)
+        ? Math.max(0, Math.min(300, parsedReconnect))
+        : defaultAutoReconnectSec,
       username: username.trim(),
       authType,
       password: authType === 'password' ? password : '',
@@ -559,8 +578,8 @@ export const NewSshModal: React.FC<Props> = ({
           ) : (
             /* ===== SSH + FILE PROTOCOL CONFIGURATION ===== */
             <>
-              <div className="grid grid-cols-4 gap-2.5">
-                <div className="col-span-2">
+              <div className="grid grid-cols-12 gap-2.5">
+                <div className="col-span-8">
                   <label className="block text-[#9a9fa8] mb-1.5 font-medium">主机 IP / 域名</label>
                   <input
                     type="text"
@@ -571,7 +590,7 @@ export const NewSshModal: React.FC<Props> = ({
                     className="w-full px-3 py-2 rounded-lg bg-[#101114] border border-[#26282e] outline-none focus:border-[#3b82f6] font-mono text-[#eceef1] transition-colors"
                   />
                 </div>
-                <div>
+                <div className="col-span-4">
                   <label className="block text-[#9a9fa8] mb-1.5 font-medium">SSH 端口</label>
                   <input
                     type="text"
@@ -580,6 +599,9 @@ export const NewSshModal: React.FC<Props> = ({
                     className="w-full px-3 py-2 rounded-lg bg-[#101114] border border-[#26282e] outline-none focus:border-[#3b82f6] font-mono text-[#eceef1] transition-colors"
                   />
                 </div>
+              </div>
+
+              <div className="grid grid-cols-2 gap-2.5">
                 <div>
                   <label className="block text-[#9a9fa8] mb-1.5 font-medium" title="SSH 握手与 TCP 连接超时时间（5~300 秒）">
                     超时 (秒)
@@ -591,6 +613,24 @@ export const NewSshModal: React.FC<Props> = ({
                     value={connectTimeoutSec}
                     onChange={(e) => setConnectTimeoutSec(e.target.value)}
                     placeholder="60"
+                    className="w-full px-2.5 py-2 rounded-lg bg-[#101114] border border-[#26282e] outline-none focus:border-[#3b82f6] font-mono text-[#eceef1] transition-colors"
+                  />
+                </div>
+                <div>
+                  <label
+                    className="flex items-center justify-between text-[#9a9fa8] mb-1.5 font-medium"
+                    title="断线后后台无缝自动重连窗口时长（0~300 秒，填 0 关闭自动重连）"
+                  >
+                    <span>断线自动重连 (秒)</span>
+                    <span className="text-[10px] font-normal text-[#636873]">0=关闭</span>
+                  </label>
+                  <input
+                    type="number"
+                    min={0}
+                    max={300}
+                    value={autoReconnectSec}
+                    onChange={(e) => setAutoReconnectSec(e.target.value)}
+                    placeholder="30"
                     className="w-full px-2.5 py-2 rounded-lg bg-[#101114] border border-[#26282e] outline-none focus:border-[#3b82f6] font-mono text-[#eceef1] transition-colors"
                   />
                 </div>

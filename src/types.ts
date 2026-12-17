@@ -11,6 +11,7 @@ export interface AiConfig {
 
 export type ConnectionType = 'ssh' | 'serial';
 export type FileProtocol = 'sftp' | 'scp' | 'ftp';
+export type SessionStatus = 'connecting' | 'connected' | 'reconnecting' | 'stopped';
 
 export interface SerialPortInfo {
   path: string;
@@ -31,6 +32,7 @@ export interface SavedHost {
   host: string;
   port: number;
   connectTimeoutSec?: number;
+  autoReconnectSec?: number;
   username: string;
   authType: 'password' | 'privateKey';
   password?: string;
@@ -72,6 +74,7 @@ export interface TerminalAppearance {
   aiCardBg?: string;
   backgroundImage: string;
   backgroundOpacity: number;
+  defaultAutoReconnectSec?: number;
 }
 
 export interface PasswordTemplate {
@@ -188,6 +191,15 @@ export interface ActiveSession {
   osDetail: string;
   timezone: string;
   connected: boolean;
+  status: SessionStatus;
+  connectStartedAt?: number;
+  connectTimeoutSec?: number;
+  reconnectTimeoutSec?: number;
+  reconnectStartedAt?: number;
+  reconnectDeadlineAt?: number;
+  reconnectAttempt?: number;
+  statusMessage?: string;
+  stoppedSeq?: number;
   utf8Pty?: boolean;
   fileProtocol: FileProtocol;
   fileProtocolWarning?: string;
@@ -291,7 +303,7 @@ declare global {
       aiReset: (sessionId: string) => Promise<void>;
       onSshData: (cb: (payload: { sessionId: string; data: string }) => void) => () => void;
       onSshCwd: (cb: (payload: { sessionId: string; cwd: string }) => void) => () => void;
-      onSshClosed: (cb: (payload: { sessionId: string; cwd?: string }) => void) => () => void;
+      onSshClosed: (cb: (payload: { sessionId: string; reason?: string }) => void) => () => void;
       onSftpTransfer: (cb: (payload: TransferItem) => void) => () => void;
     };
   }

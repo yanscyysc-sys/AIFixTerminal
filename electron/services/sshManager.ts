@@ -102,6 +102,9 @@ interface SessionState {
   recentOutput: string;
   prevSample: PrevSample | null;
   connected: boolean;
+  lastError?: string;
+  closingManually?: boolean;
+  closedEmitted?: boolean;
 }
 
 function formatMode(mode: number, isDir: boolean, isLink: boolean): string {
@@ -150,6 +153,19 @@ export class SshManager extends EventEmitter {
     return true;
   }
 
+  private emitClosedOnce(state: SessionState, reason?: string): void {
+    if (state.closedEmitted || state.closingManually) return;
+    state.closedEmitted = true;
+    state.connected = false;
+    if (this.sessions.get(state.id) === state) {
+      this.sessions.delete(state.id);
+    }
+    this.emit('closed', {
+      sessionId: state.id,
+      reason: reason || state.lastError || 'Software caused connection abort'
+    });
+  }
+
   async connect(opts: SshConnectOptions): Promise<{
     sessionId: string;
     cwd: string;
@@ -161,6 +177,7 @@ export class SshManager extends EventEmitter {
     remoteBins: string[];
     remoteHistory: string[];
   }> {
+    this.cancelConnect(opts.sessionId);
     this.disconnect(opts.sessionId);
 
     const client = new Client();
@@ -179,17 +196,20 @@ export class SshManager extends EventEmitter {
       timezone: 'CST',
       recentOutput: '',
       prevSample: null,
-      connected: false
+      connected: false,
+      lastError: undefined,
+      closingManually: false,
+      closedEmitted: false
     };
 
-    const timeoutSec = Math.max(5, Math.min(300, Number(opts.connectTimeoutSec) || 60));
+    const timeoutSec = Math.max(2, Math.min(300, Number(opts.connectTimeoutSec) || 60));
     const connectConfig: any = {
       host: opts.host,
       port: opts.port || 22,
       username: opts.username,
       readyTimeout: timeoutSec * 1000,
-      keepaliveInterval: 15000,
-      keepaliveCountMax: 3,
+      keepaliveInterval: 5000,
+      keepaliveCountMax: 2,
       algorithms: {
         kex: [
           'curve25519-sha256',
@@ -294,16 +314,16 @@ export class SshManager extends EventEmitter {
         resolve();
       });
       client.on('error', (err) => {
+        state.lastError = err?.message || String(err);
         if (!settled) {
           finishReject(err);
         }
       });
       client.on('close', () => {
         if (!settled) {
-          finishReject(new Error(cancelled ? 'USER_CANCELLED' : 'SSH 连接在握手完成前已关闭'));
-        } else if (state.connected) {
-          state.connected = false;
-          this.emit('closed', { sessionId: opts.sessionId });
+          finishReject(new Error(cancelled ? 'USER_CANCELLED' : state.lastError || 'SSH 连接在握手完成前已关闭'));
+        } else {
+          this.emitClosedOnce(state, state.lastError || 'Software caused connection abort');
         }
       });
       client.connect(connectConfig);
@@ -405,7 +425,7 @@ export class SshManager extends EventEmitter {
     });
 
     shell.on('close', () => {
-      this.emit('closed', { sessionId: opts.sessionId });
+      this.emitClosedOnce(state, state.lastError || 'Software caused connection abort');
     });
 
     // Bootstrap session metadata, PATH binaries & remote shell history in one fast exec
@@ -478,7 +498,9 @@ export class SshManager extends EventEmitter {
   disconnect(sessionId: string): void {
     const state = this.sessions.get(sessionId);
     if (!state) return;
+    state.closingManually = true;
     state.connected = false;
+    this.sessions.delete(sessionId);
     try {
       state.shell?.close();
     } catch {
@@ -486,10 +508,10 @@ export class SshManager extends EventEmitter {
     }
     try {
       state.client.end();
+      state.client.destroy();
     } catch {
       // ignore
     }
-    this.sessions.delete(sessionId);
   }
 
   disconnectAll(): void {

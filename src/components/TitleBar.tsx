@@ -1,6 +1,6 @@
 import React, { useEffect, useState } from 'react';
 import { ActiveSession, AiConfig } from '../types';
-import { Activity, Copy, Download, Folder, Minus, Plus, Search, Sparkles, Square, Trash2, X } from 'lucide-react';
+import { Activity, Copy, Download, Folder, Loader2, Minus, Plus, Search, Sparkles, Square, Trash2, X } from 'lucide-react';
 
 interface Props {
   sessions: ActiveSession[];
@@ -77,9 +77,12 @@ export const TitleBar: React.FC<Props> = ({
           <div className="flex items-center gap-1 min-w-0 max-w-[60%] overflow-x-auto app-no-drag">
             {sessions.map((s) => {
               const active = s.id === activeSessionId;
+              const status = s.status || (s.connected ? 'connected' : 'stopped');
               return (
                 <div
                   key={s.id}
+                  data-session-id={s.id}
+                  data-session-status={status}
                   onClick={() => onSelectSession(s.id)}
                   onContextMenu={(e) => {
                     e.preventDefault();
@@ -95,16 +98,34 @@ export const TitleBar: React.FC<Props> = ({
                       ? `${s.name} (${s.host} · ${s.port} bps) — 右键可复制会话、保存输出或搜索`
                       : `${s.name} (${s.username}@${s.host}:${s.port}) — 右键可复制会话、保存输出或搜索`
                   }
-                  className={`group flex items-center gap-2 px-3 py-1 rounded-md text-xs cursor-pointer transition-colors shrink-0 max-w-[200px] ${
+                  className={`group flex items-center gap-1.5 px-2.5 py-1 rounded-md text-xs cursor-pointer transition-colors shrink-0 max-w-[235px] ${
                     active
                       ? 'bg-[#252832] text-[#f3f4f6] font-medium border border-[#343846] shadow-sm'
                       : 'text-[#9a9fa8] hover:bg-[#1c1e24] hover:text-[#eceef1] border border-transparent'
                   }`}
                 >
-                  <span
-                    className={`w-1.5 h-1.5 rounded-full shrink-0 ${s.connected ? 'bg-[#22c55e]' : 'bg-[#ef4444]'}`}
-                  />
+                  {status === 'connecting' ? (
+                    <Loader2 className="w-3 h-3 text-[#3b82f6] animate-spin shrink-0" />
+                  ) : status === 'reconnecting' ? (
+                    <Loader2 className="w-3 h-3 text-[#f59e0b] animate-spin shrink-0" />
+                  ) : (
+                    <span
+                      className={`w-1.5 h-1.5 rounded-full shrink-0 ${
+                        status === 'connected' ? 'bg-[#22c55e]' : 'bg-[#ef4444]'
+                      }`}
+                    />
+                  )}
                   <span className="truncate">{s.name}</span>
+                  {status === 'connecting' && (
+                    <span className="text-[10px] font-medium text-[#60a5fa] bg-[#3b82f6]/15 px-1 py-0.2 rounded shrink-0">
+                      连接中
+                    </span>
+                  )}
+                  {status === 'reconnecting' && (
+                    <span className="text-[10px] font-medium text-[#fbbf24] bg-[#f59e0b]/15 px-1 py-0.2 rounded shrink-0">
+                      重连中
+                    </span>
+                  )}
                   <button
                     onClick={(e) => {
                       e.stopPropagation();

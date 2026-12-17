@@ -45,6 +45,23 @@ const DEFAULT_AI: AiConfig = {
   contextLines: 30
 };
 
+function cleanConnectError(err: any, fallback: string): string {
+  const raw = String(err?.message || err || '');
+  const clean = raw.replace(/^Error invoking remote method '[^']+':\s*(Error:\s*)?/i, '').trim();
+  return clean || fallback;
+}
+
+function buildStoppedPrompt(reason?: string): string {
+  const cleanReason = (reason || 'Software caused connection abort').trim();
+  return (
+    `\r\n\x1b[31mNetwork error: ${cleanReason}\x1b[0m\r\n` +
+    `\r\n\x1b[31mSession stopped\x1b[0m\r\n` +
+    `    - Press \x1b[35m<Return>\x1b[0m to exit tab\r\n` +
+    `    - Press \x1b[35mR\x1b[0m to restart session\r\n` +
+    `    - Press \x1b[35mS\x1b[0m to save terminal output to file\r\n`
+  );
+}
+
 export default function App() {
   const [config, setConfig] = useState<AppConfig>({
     ai: DEFAULT_AI,
@@ -98,19 +115,19 @@ export default function App() {
   const [sshModalEditOnly, setSshModalEditOnly] = useState(false);
   const [sshModalDefaultFolder, setSshModalDefaultFolder] = useState<string | null>(null);
   const [sshModalDefaultConnType, setSshModalDefaultConnType] = useState<ConnectionType>('ssh');
-  const [sshConnecting, setSshConnecting] = useState(false);
   const [sshError, setSshError] = useState<string | null>(null);
-  const [connectingOverlay, setConnectingOverlay] = useState<{
-    sessionId: string;
-    name: string;
-    target: string;
-    protocolLabel: string;
-    timeoutSec: number;
-    startedAt: number;
-  } | null>(null);
-  const [connectElapsedSec, setConnectElapsedSec] = useState(0);
-  const cancelledSessionIdsRef = useRef<Set<string>>(new Set());
+  const sessionsRef = useRef<ActiveSession[]>(sessions);
+  const configRef = useRef<AppConfig>(config);
+  const activeSessionIdRef = useRef<string | null>(activeSessionId);
+  const manualClosingIdsRef = useRef<Set<string>>(new Set());
+  const sessionGenRef = useRef<Map<string, number>>(new Map());
+  const reconnectWaitersRef = useRef<Map<string, { timer: number; wake: () => void }>>(new Map());
+  const editingSessionIdRef = useRef<string | null>(null);
   const [procModalOpen, setProcModalOpen] = useState(false);
+
+  sessionsRef.current = sessions;
+  configRef.current = config;
+  activeSessionIdRef.current = activeSessionId;
   const [cmdToolOpen, setCmdToolOpen] = useState(false);
   const [cmdToolTab, setCmdToolTab] = useState<'input' | 'saved'>('input');
   const [externalFill, setExternalFill] = useState<{ text: string; seq: number } | null>(null);
@@ -127,7 +144,360 @@ export default function App() {
   const activeSession = sessions.find((s) => s.id === activeSessionId) || null;
   const activeSessionFiles = openFiles.filter((f) => f.sessionId === activeSessionId);
 
-  // Load persisted config on mount
+  const getEffectiveAutoReconnectSec = useCallback((host?: SavedHost | null): number => {
+    if (host && typeof host.autoReconnectSec === 'number' && Number.isFinite(host.autoReconnectSec)) {
+      return Math.max(0, Math.min(300, Math.round(host.autoReconnectSec)));
+    }
+    const globalVal = configRef.current.terminalAppearance?.defaultAutoReconnectSec;
+    if (typeof globalVal === 'number' && Number.isFinite(globalVal)) {
+      return Math.max(0, Math.min(300, Math.round(globalVal)));
+    }
+    return 30;
+  }, []);
+
+  const bumpSessionGen = useCallback((sessionId: string): number => {
+    const next = (sessionGenRef.current.get(sessionId) || 0) + 1;
+    sessionGenRef.current.set(sessionId, next);
+    const waiter = reconnectWaitersRef.current.get(sessionId);
+    if (waiter) {
+      window.clearTimeout(waiter.timer);
+      reconnectWaitersRef.current.delete(sessionId);
+      waiter.wake();
+    }
+    return next;
+  }, []);
+
+  const transitionSessionToStopped = useCallback((sessionId: string, reason: string) => {
+    const cleanReason = (reason || 'Software caused connection abort').trim();
+    setSessions((prev) =>
+      prev.map((s) =>
+        s.id === sessionId
+          ? {
+              ...s,
+              status: 'stopped',
+              connected: false,
+              statusMessage: cleanReason,
+              stoppedSeq: (s.stoppedSeq || 0) + 1,
+              connectStartedAt: undefined,
+              reconnectStartedAt: undefined,
+              reconnectDeadlineAt: undefined,
+              reconnectAttempt: undefined
+            }
+          : s
+      )
+    );
+    terminalRef.current?.writeLocal(sessionId, buildStoppedPrompt(cleanReason));
+  }, []);
+
+  const connectBackendForHost = useCallback(async (sessionId: string, host: SavedHost, timeoutSec: number) => {
+    const isSerial = host.connectionType === 'serial';
+    if (isSerial) {
+      const com = host.serialPort || host.host || 'COM1';
+      const baud = Number(host.baudRate) || Number(host.port) || 115200;
+      const dataBits = host.dataBits || 8;
+      const stopBits = host.stopBits || '1';
+      const parity = host.parity || 'none';
+      const flowControl = host.flowControl || 'none';
+      const res = await window.aiterm.serialConnect({
+        sessionId,
+        name: host.name,
+        serialPort: com,
+        baudRate: baud,
+        dataBits,
+        stopBits,
+        parity,
+        flowControl
+      });
+      return {
+        isSerial: true as const,
+        serialRes: res,
+        serialConfig: {
+          serialPort: res.serialPort,
+          baudRate: res.baudRate,
+          dataBits,
+          stopBits,
+          parity,
+          flowControl
+        }
+      };
+    }
+
+    const proto = host.fileProtocol === 'ftp' ? 'ftp' : host.fileProtocol === 'scp' ? 'scp' : 'sftp';
+    const res = await window.aiterm.sshConnect({
+      sessionId,
+      name: host.name,
+      host: host.host,
+      port: host.port,
+      connectTimeoutSec: timeoutSec,
+      username: host.username,
+      authType: host.authType,
+      password: host.password,
+      privateKeyPath: host.privateKeyPath,
+      passphrase: host.passphrase,
+      fileProtocol: proto,
+      ftpPort: host.ftpPort || 21,
+      ftpSameAsSsh: host.ftpSameAsSsh !== false,
+      ftpUsername: host.ftpUsername,
+      ftpPassword: host.ftpPassword,
+      ftpSecure: host.ftpSecure
+    });
+    return {
+      isSerial: false as const,
+      proto,
+      sshRes: res
+    };
+  }, []);
+
+  const applyConnectedToSession = useCallback(
+    (
+      sessionId: string,
+      host: SavedHost,
+      result: Awaited<ReturnType<typeof connectBackendForHost>>,
+      isReconnect: boolean
+    ) => {
+      if (result.isSerial) {
+        const { serialRes, serialConfig } = result;
+        setSessions((prev) =>
+          prev.map((s) =>
+            s.id === sessionId
+              ? {
+                  ...s,
+                  name: host.name || serialRes.serialPort,
+                  connectionType: 'serial',
+                  host: serialRes.serialPort,
+                  port: serialRes.baudRate,
+                  username: 'serial',
+                  cwd: '~',
+                  osName: 'Serial',
+                  osDetail: `${serialRes.serialPort} @ ${serialRes.baudRate} bps`,
+                  timezone: 'LOCAL',
+                  connected: true,
+                  status: 'connected',
+                  utf8Pty: false,
+                  fileProtocol: 'sftp',
+                  serialConfig,
+                  connectStartedAt: undefined,
+                  reconnectStartedAt: undefined,
+                  reconnectDeadlineAt: undefined,
+                  reconnectAttempt: undefined,
+                  statusMessage: undefined
+                }
+              : s
+          )
+        );
+        toast(
+          isReconnect
+            ? `串口已重新连接：${serialRes.serialPort}`
+            : `已打开串口 ${serialRes.serialPort} (${serialRes.baudRate} bps)`,
+          'success'
+        );
+      } else {
+        const { sshRes, proto } = result;
+        setSessions((prev) =>
+          prev.map((s) =>
+            s.id === sessionId
+              ? {
+                  ...s,
+                  name: host.name || `${host.username}@${host.host}`,
+                  connectionType: 'ssh',
+                  host: host.host,
+                  port: host.port,
+                  username: host.username,
+                  cwd: sshRes.cwd,
+                  osName: sshRes.osName,
+                  osDetail: sshRes.osDetail,
+                  timezone: sshRes.timezone,
+                  connected: true,
+                  status: 'connected',
+                  utf8Pty: sshRes.utf8Pty !== false,
+                  fileProtocol: sshRes.fileProtocol || proto,
+                  fileProtocolWarning: sshRes.fileProtocolWarning,
+                  remoteBins: sshRes.remoteBins,
+                  remoteHistory: sshRes.remoteHistory,
+                  connectStartedAt: undefined,
+                  reconnectStartedAt: undefined,
+                  reconnectDeadlineAt: undefined,
+                  reconnectAttempt: undefined,
+                  statusMessage: undefined
+                }
+              : s
+          )
+        );
+        if (!isReconnect && activeSessionIdRef.current === sessionId) {
+          setActiveRail('files');
+          setSidebarVisible(true);
+        }
+        if (isReconnect) {
+          setSftpRefreshSignal((n) => n + 1);
+          toast(`已恢复连接：${host.name || host.host}`, 'success');
+        } else if (sshRes.fileProtocolWarning) {
+          toast(`SSH 已连接，但 ${sshRes.fileProtocolWarning}`, 'warning');
+        } else {
+          toast(`已连接 ${host.username}@${host.host}:${host.port} (${proto.toUpperCase()})`, 'success');
+        }
+      }
+    },
+    [toast]
+  );
+
+  const runAutoReconnectLoop = useCallback(
+    async (sessionId: string, host: SavedHost, autoSec: number, initialReason: string) => {
+      const myGen = bumpSessionGen(sessionId);
+      const startedAt = Date.now();
+      const deadlineAt = startedAt + autoSec * 1000;
+      let lastErr = initialReason || 'Connection lost';
+
+      setSessions((prev) =>
+        prev.map((s) =>
+          s.id === sessionId
+            ? {
+                ...s,
+                status: 'reconnecting',
+                connected: false,
+                reconnectStartedAt: startedAt,
+                reconnectDeadlineAt: deadlineAt,
+                reconnectTimeoutSec: autoSec,
+                reconnectAttempt: 1,
+                statusMessage: lastErr
+              }
+            : s
+        )
+      );
+
+      // Brief settle delay (500ms, wakeable via "立即重试") so network/socket teardown settles and UI reflects reconnecting
+      const initialWait = Math.min(500, Math.max(0, deadlineAt - Date.now()));
+      if (initialWait > 0) {
+        await new Promise<void>((resolve) => {
+          const timer = window.setTimeout(() => {
+            reconnectWaitersRef.current.delete(sessionId);
+            resolve();
+          }, initialWait);
+          reconnectWaitersRef.current.set(sessionId, { timer, wake: resolve });
+        });
+      }
+
+      let attempt = 0;
+      while (true) {
+        if (sessionGenRef.current.get(sessionId) !== myGen || manualClosingIdsRef.current.has(sessionId)) {
+          return;
+        }
+        const remainingMs = deadlineAt - Date.now();
+        if (remainingMs <= 0) break;
+
+        attempt += 1;
+        setSessions((prev) =>
+          prev.map((s) =>
+            s.id === sessionId
+              ? {
+                  ...s,
+                  status: 'reconnecting',
+                  connected: false,
+                  reconnectAttempt: attempt,
+                  statusMessage: lastErr
+                }
+              : s
+          )
+        );
+
+        const attemptTimeoutSec = Math.max(2, Math.ceil(remainingMs / 1000));
+        try {
+          const result = await connectBackendForHost(sessionId, host, attemptTimeoutSec);
+          if (sessionGenRef.current.get(sessionId) !== myGen || manualClosingIdsRef.current.has(sessionId)) {
+            await window.aiterm.sshDisconnect(sessionId).catch(() => {});
+            return;
+          }
+          applyConnectedToSession(sessionId, host, result, true);
+          return;
+        } catch (err: any) {
+          if (sessionGenRef.current.get(sessionId) !== myGen || manualClosingIdsRef.current.has(sessionId)) {
+            return;
+          }
+          const raw = String(err?.message || err || '');
+          if (raw.includes('USER_CANCELLED')) return;
+          lastErr = cleanConnectError(err, lastErr || 'Network error');
+        }
+
+        const leftAfterFail = deadlineAt - Date.now();
+        if (leftAfterFail <= 0) break;
+
+        const waitMs = Math.min(2000, leftAfterFail);
+        await new Promise<void>((resolve) => {
+          const timer = window.setTimeout(() => {
+            reconnectWaitersRef.current.delete(sessionId);
+            resolve();
+          }, waitMs);
+          reconnectWaitersRef.current.set(sessionId, { timer, wake: resolve });
+        });
+      }
+
+      if (sessionGenRef.current.get(sessionId) !== myGen || manualClosingIdsRef.current.has(sessionId)) {
+        return;
+      }
+      const stopMsg = lastErr
+        ? `${lastErr}（自动重连 ${autoSec}s 超时）`
+        : `连接已断开（自动重连 ${autoSec}s 超时）`;
+      transitionSessionToStopped(sessionId, stopMsg);
+    },
+    [bumpSessionGen, connectBackendForHost, applyConnectedToSession, transitionSessionToStopped]
+  );
+
+  const runSingleConnect = useCallback(
+    async (sessionId: string, host: SavedHost, mode: 'initial' | 'restart') => {
+      const myGen = bumpSessionGen(sessionId);
+      const isSerial = host.connectionType === 'serial';
+      const timeoutSec = isSerial ? 15 : Math.max(5, Math.min(300, Number(host.connectTimeoutSec) || 60));
+
+      if (mode === 'restart') {
+        const now = Date.now();
+        terminalRef.current?.writeLocal(sessionId, '\r\n\x1b[36mRestarting session...\x1b[0m\r\n');
+        setSessions((prev) =>
+          prev.map((s) =>
+            s.id === sessionId
+              ? {
+                  ...s,
+                  name: host.name || s.name,
+                  host: isSerial ? (host.serialPort || host.host || 'COM1') : host.host,
+                  port: isSerial ? (Number(host.baudRate) || Number(host.port) || 115200) : (host.port || 22),
+                  username: isSerial ? 'serial' : host.username,
+                  status: 'reconnecting',
+                  connected: false,
+                  connectTimeoutSec: timeoutSec,
+                  reconnectTimeoutSec: getEffectiveAutoReconnectSec(host),
+                  reconnectStartedAt: now,
+                  reconnectDeadlineAt: now + timeoutSec * 1000,
+                  reconnectAttempt: 1,
+                  statusMessage: undefined
+                }
+              : s
+          )
+        );
+      }
+
+      try {
+        const result = await connectBackendForHost(sessionId, host, timeoutSec);
+        if (sessionGenRef.current.get(sessionId) !== myGen || manualClosingIdsRef.current.has(sessionId)) {
+          await window.aiterm.sshDisconnect(sessionId).catch(() => {});
+          return;
+        }
+        applyConnectedToSession(sessionId, host, result, mode === 'restart');
+      } catch (err: any) {
+        if (sessionGenRef.current.get(sessionId) !== myGen || manualClosingIdsRef.current.has(sessionId)) {
+          return;
+        }
+        const rawMsg = String(err?.message || err || '');
+        if (rawMsg.includes('USER_CANCELLED')) return;
+        const finalMsg = cleanConnectError(
+          err,
+          isSerial ? '打开串口失败，请检查端口号或是否被占用' : 'SSH 连接失败，请检查地址、端口及凭据'
+        );
+        transitionSessionToStopped(sessionId, finalMsg);
+        toast(`${host.name || host.host} 连接失败：${finalMsg}`, 'error');
+      }
+    },
+    [bumpSessionGen, connectBackendForHost, applyConnectedToSession, getEffectiveAutoReconnectSec, transitionSessionToStopped, toast]
+  );
+
+  // Load persisted config on mount & subscribe to SSH/SFTP events
   useEffect(() => {
     window.aiterm
       .getConfig()
@@ -146,9 +516,18 @@ export default function App() {
       setSessions((prev) => prev.map((s) => (s.id === sessionId ? { ...s, cwd } : s)));
     });
 
-    const offClosed = window.aiterm.onSshClosed(({ sessionId }) => {
-      setSessions((prev) => prev.map((s) => (s.id === sessionId ? { ...s, connected: false } : s)));
-      toast('SSH 会话已断开', 'warning');
+    const offClosed = window.aiterm.onSshClosed(({ sessionId, reason }) => {
+      if (manualClosingIdsRef.current.has(sessionId)) return;
+      const cur = sessionsRef.current.find((s) => s.id === sessionId);
+      if (!cur || cur.status !== 'connected') return;
+
+      const host = sessionHostMapRef.current.get(sessionId);
+      const autoSec = getEffectiveAutoReconnectSec(host);
+      if (autoSec > 0 && host) {
+        void runAutoReconnectLoop(sessionId, host, autoSec, reason || 'Software caused connection abort');
+      } else {
+        transitionSessionToStopped(sessionId, reason || 'Software caused connection abort');
+      }
     });
 
     const offTransfer = window.aiterm.onSftpTransfer((item) => {
@@ -164,20 +543,7 @@ export default function App() {
       offClosed();
       offTransfer();
     };
-  }, [toast]);
-
-  // Live elapsed timer for the "Connecting..." overlay modal
-  useEffect(() => {
-    if (!connectingOverlay) {
-      setConnectElapsedSec(0);
-      return;
-    }
-    setConnectElapsedSec(0);
-    const t = window.setInterval(() => {
-      setConnectElapsedSec(Math.floor((Date.now() - connectingOverlay.startedAt) / 1000));
-    }, 300);
-    return () => window.clearInterval(t);
-  }, [connectingOverlay]);
+  }, [getEffectiveAutoReconnectSec, runAutoReconnectLoop, transitionSessionToStopped]);
 
   // Telemetry polling every 2.5s when monitor visible & SSH connected (skip for serial sessions)
   useEffect(() => {
@@ -205,204 +571,178 @@ export default function App() {
     };
   }, [activeSession?.id, activeSession?.connected, monitorVisible]);
 
-  // Connect SSH or Serial Port handler
+  // Non-blocking per-tab SSH or Serial Port connection handler
   const handleConnectSsh = async (host: SavedHost, saveToHosts: boolean) => {
-    setSshConnecting(true);
     setSshError(null);
-    const sessionId = `sess-${Date.now()}`;
-    const isSerial = host.connectionType === 'serial';
-    const timeoutSec = Math.max(5, Math.min(300, Number(host.connectTimeoutSec) || 60));
-    const protoLabel = isSerial
-      ? 'SERIAL'
-      : (host.fileProtocol === 'ftp' ? 'FTP' : host.fileProtocol === 'scp' ? 'SCP' : 'SFTP');
+    setSshModalOpen(false);
+    setConnManagerOpen(false);
 
-    setConnectingOverlay({
-      sessionId,
-      name: host.name || host.host,
-      target: isSerial
-        ? `${host.serialPort || host.host} @ ${host.baudRate || host.port || 115200} bps`
-        : `${host.username}@${host.host}:${host.port}`,
-      protocolLabel: protoLabel,
-      timeoutSec: isSerial ? 15 : timeoutSec,
-      startedAt: Date.now()
-    });
-
-    try {
-      if (isSerial) {
-        const com = host.serialPort || host.host || 'COM1';
-        const baud = Number(host.baudRate) || Number(host.port) || 115200;
-        const dataBits = host.dataBits || 8;
-        const stopBits = host.stopBits || '1';
-        const parity = host.parity || 'none';
-        const flowControl = host.flowControl || 'none';
-
-        const res = await window.aiterm.serialConnect({
-          sessionId,
-          name: host.name,
-          serialPort: com,
-          baudRate: baud,
-          dataBits,
-          stopBits,
-          parity,
-          flowControl
-        });
-        if (cancelledSessionIdsRef.current.has(sessionId)) {
-          await window.aiterm.sshDisconnect(sessionId).catch(() => {});
-          return;
-        }
-
-        const newSession: ActiveSession = {
-          id: sessionId,
-          name: host.name,
-          connectionType: 'serial',
-          host: res.serialPort,
-          port: res.baudRate,
-          username: 'serial',
-          cwd: '~',
-          osName: 'Serial',
-          osDetail: `${res.serialPort} @ ${res.baudRate} bps`,
-          timezone: 'LOCAL',
-          connected: true,
-          utf8Pty: false,
-          fileProtocol: 'sftp',
-          serialConfig: {
-            serialPort: res.serialPort,
-            baudRate: res.baudRate,
-            dataBits,
-            stopBits,
-            parity,
-            flowControl
-          },
-          remoteBins: [],
-          remoteHistory: []
-        };
-
-        setSessions((prev) => [...prev, newSession]);
-        sessionHostMapRef.current.set(sessionId, { ...host });
-        setActiveSessionId(sessionId);
-        setSshModalOpen(false);
-        toast(`已打开串口 ${res.serialPort} (${res.baudRate} bps)`, 'success');
-      } else {
-        const proto = host.fileProtocol === 'ftp' ? 'ftp' : host.fileProtocol === 'scp' ? 'scp' : 'sftp';
-        const res = await window.aiterm.sshConnect({
-          sessionId,
-          name: host.name,
-          host: host.host,
-          port: host.port,
-          connectTimeoutSec: timeoutSec,
-          username: host.username,
-          authType: host.authType,
-          password: host.password,
-          privateKeyPath: host.privateKeyPath,
-          passphrase: host.passphrase,
-          fileProtocol: proto,
-          ftpPort: host.ftpPort || 21,
-          ftpSameAsSsh: host.ftpSameAsSsh !== false,
-          ftpUsername: host.ftpUsername,
-          ftpPassword: host.ftpPassword,
-          ftpSecure: host.ftpSecure
-        });
-        if (cancelledSessionIdsRef.current.has(sessionId)) {
-          await window.aiterm.sshDisconnect(sessionId).catch(() => {});
-          return;
-        }
-
-        const newSession: ActiveSession = {
-          id: sessionId,
-          name: host.name,
-          connectionType: 'ssh',
-          host: host.host,
-          port: host.port,
-          username: host.username,
-          cwd: res.cwd,
-          osName: res.osName,
-          osDetail: res.osDetail,
-          timezone: res.timezone,
-          connected: true,
-          utf8Pty: res.utf8Pty !== false,
-          fileProtocol: res.fileProtocol || proto,
-          fileProtocolWarning: res.fileProtocolWarning,
-          remoteBins: res.remoteBins,
-          remoteHistory: res.remoteHistory
-        };
-
-        setSessions((prev) => [...prev, newSession]);
-        sessionHostMapRef.current.set(sessionId, { ...host });
-        setActiveSessionId(sessionId);
-        setSshModalOpen(false);
-        setActiveRail('files');
-        setSidebarVisible(true);
-        if (res.fileProtocolWarning) {
-          toast(`SSH 已连接，但 ${res.fileProtocolWarning}`, 'warning');
-        } else {
-          toast(`已连接 ${host.username}@${host.host}:${host.port} (${proto.toUpperCase()})`, 'success');
-        }
-      }
-
-      if (saveToHosts) {
-        const exists = config.hosts.some((h) => h.id === host.id);
-        const nextHosts = exists
-          ? config.hosts.map((h) => (h.id === host.id ? host : h))
-          : [host, ...config.hosts];
-        const saved = await window.aiterm.saveHosts(nextHosts);
-        setConfig((prev) => ({ ...prev, hosts: saved }));
-      }
-    } catch (err: any) {
-      const rawMsg = String(err?.message || err || '');
-      if (cancelledSessionIdsRef.current.has(sessionId) || rawMsg.includes('USER_CANCELLED')) {
-        return;
-      }
-      const cleanMsg = rawMsg
-        .replace(/^Error invoking remote method '[^']+':\s*(Error:\s*)?/i, '')
-        .trim();
-      const finalMsg =
-        cleanMsg || (isSerial ? '打开串口失败，请检查端口号或是否被占用' : 'SSH 连接失败，请检查地址、端口及凭据');
-      setSshError(finalMsg);
-      toast(`连接失败：${finalMsg}`, 'error');
-      // If triggered via 1-click quick-connect (modal closed), pop open the modal so user sees the error & can fix credentials
-      setSshModalHost(host);
-      setSshModalEditOnly(false);
-      setSshModalDefaultConnType(isSerial ? 'serial' : 'ssh');
-      setSshModalOpen(true);
-    } finally {
-      cancelledSessionIdsRef.current.delete(sessionId);
-      setConnectingOverlay((cur) => (cur?.sessionId === sessionId ? null : cur));
-      setSshConnecting(false);
+    if (saveToHosts) {
+      const curHosts = configRef.current.hosts;
+      const exists = curHosts.some((h) => h.id === host.id);
+      const nextHosts = exists ? curHosts.map((h) => (h.id === host.id ? host : h)) : [host, ...curHosts];
+      window.aiterm
+        .saveHosts(nextHosts)
+        .then((saved) => setConfig((prev) => ({ ...prev, hosts: saved })))
+        .catch(() => {});
     }
+
+    const reuseId = editingSessionIdRef.current;
+    editingSessionIdRef.current = null;
+    if (reuseId && sessionsRef.current.some((s) => s.id === reuseId)) {
+      sessionHostMapRef.current.set(reuseId, { ...host });
+      setActiveSessionId(reuseId);
+      void runSingleConnect(reuseId, host, 'restart');
+      return;
+    }
+
+    const sessionId = `sess-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+    const isSerial = host.connectionType === 'serial';
+    const timeoutSec = isSerial ? 15 : Math.max(5, Math.min(300, Number(host.connectTimeoutSec) || 60));
+    const reconnectSec = getEffectiveAutoReconnectSec(host);
+    const proto = host.fileProtocol === 'ftp' ? 'ftp' : host.fileProtocol === 'scp' ? 'scp' : 'sftp';
+    const defaultHome = host.defaultPath || (host.username === 'root' ? '/root' : `/home/${host.username || 'user'}`);
+
+    const pendingSession: ActiveSession = {
+      id: sessionId,
+      name: host.name || (isSerial ? host.serialPort || host.host : `${host.username}@${host.host}`),
+      connectionType: isSerial ? 'serial' : 'ssh',
+      host: isSerial ? (host.serialPort || host.host || 'COM1') : host.host,
+      port: isSerial ? (Number(host.baudRate) || Number(host.port) || 115200) : (host.port || 22),
+      username: isSerial ? 'serial' : host.username,
+      cwd: isSerial ? '~' : defaultHome,
+      osName: isSerial ? 'Serial' : 'Linux',
+      osDetail: isSerial
+        ? `${host.serialPort || host.host || 'COM1'} @ ${host.baudRate || host.port || 115200} bps`
+        : 'Connecting...',
+      timezone: isSerial ? 'LOCAL' : 'UTC',
+      connected: false,
+      status: 'connecting',
+      connectStartedAt: Date.now(),
+      connectTimeoutSec: timeoutSec,
+      reconnectTimeoutSec: reconnectSec,
+      utf8Pty: !isSerial,
+      fileProtocol: isSerial ? 'sftp' : proto,
+      serialConfig: isSerial
+        ? {
+            serialPort: host.serialPort || host.host || 'COM1',
+            baudRate: Number(host.baudRate) || Number(host.port) || 115200,
+            dataBits: host.dataBits || 8,
+            stopBits: host.stopBits || '1',
+            parity: host.parity || 'none',
+            flowControl: host.flowControl || 'none'
+          }
+        : undefined,
+      remoteBins: [],
+      remoteHistory: []
+    };
+
+    sessionHostMapRef.current.set(sessionId, { ...host });
+    setSessions((prev) => [...prev, pendingSession]);
+    setActiveSessionId(sessionId);
+
+    void runSingleConnect(sessionId, host, 'initial');
   };
 
-  const handleCancelConnecting = async () => {
-    if (!connectingOverlay) return;
-    const { sessionId, name } = connectingOverlay;
-    cancelledSessionIdsRef.current.add(sessionId);
-    setConnectingOverlay(null);
-    setSshConnecting(false);
+  const handleStopConnect = useCallback(
+    async (sessionId: string) => {
+      const cur = sessionsRef.current.find((s) => s.id === sessionId);
+      const wasReconnecting = cur?.status === 'reconnecting';
+      bumpSessionGen(sessionId);
+      try {
+        await window.aiterm.sshCancelConnect(sessionId);
+      } catch {
+        // ignore
+      }
+      transitionSessionToStopped(sessionId, wasReconnecting ? '用户已停止自动重连' : '用户已停止连接');
+      if (cur) {
+        toast(`${wasReconnecting ? '已停止自动重连' : '已停止连接'}：${cur.name}`, 'info');
+      }
+    },
+    [bumpSessionGen, transitionSessionToStopped, toast]
+  );
+
+  const handleRetryReconnectNow = useCallback(
+    (sessionId: string) => {
+      const waiter = reconnectWaitersRef.current.get(sessionId);
+      if (waiter) {
+        window.clearTimeout(waiter.timer);
+        reconnectWaitersRef.current.delete(sessionId);
+        waiter.wake();
+        return;
+      }
+      const cur = sessionsRef.current.find((s) => s.id === sessionId);
+      if (cur?.status === 'stopped') {
+        const host = sessionHostMapRef.current.get(sessionId);
+        if (host) void runSingleConnect(sessionId, host, 'restart');
+      }
+    },
+    [runSingleConnect]
+  );
+
+  const handleRestartSession = useCallback(
+    (sessionId: string) => {
+      const cur = sessionsRef.current.find((s) => s.id === sessionId);
+      if (!cur || cur.status === 'connecting' || cur.status === 'reconnecting') return;
+      const host = sessionHostMapRef.current.get(sessionId);
+      if (!host) {
+        editingSessionIdRef.current = sessionId;
+        setSshModalHost(null);
+        setSshModalEditOnly(false);
+        setSshError(null);
+        setSshModalOpen(true);
+        return;
+      }
+      void runSingleConnect(sessionId, host, 'restart');
+    },
+    [runSingleConnect]
+  );
+
+  const handleEditSessionConfig = useCallback((sessionId: string) => {
+    const host = sessionHostMapRef.current.get(sessionId) || null;
+    editingSessionIdRef.current = sessionId;
+    setSshModalHost(host);
+    setSshModalEditOnly(false);
+    setSshModalDefaultFolder(host?.folderId || null);
+    setSshModalDefaultConnType(host?.connectionType === 'serial' ? 'serial' : 'ssh');
+    setSshError(null);
+    setSshModalOpen(true);
+  }, []);
+
+  const handleCloseSession = async (id: string) => {
+    manualClosingIdsRef.current.add(id);
+    bumpSessionGen(id);
     try {
-      await window.aiterm.sshCancelConnect(sessionId);
+      await window.aiterm.sshCancelConnect(id);
     } catch {
       // ignore
     }
-    toast(`已停止连接：${name}`, 'info');
-  };
-
-  const handleCloseSession = async (id: string) => {
-    await window.aiterm.sshDisconnect(id);
+    try {
+      await window.aiterm.sshDisconnect(id);
+    } catch {
+      // ignore
+    }
     sessionHostMapRef.current.delete(id);
     setSessions((prev) => {
       const next = prev.filter((s) => s.id !== id);
-      if (activeSessionId === id) {
+      if (activeSessionIdRef.current === id) {
         setActiveSessionId(next.length ? next[next.length - 1].id : null);
       }
       return next;
     });
     setOpenFiles((prev) => prev.filter((f) => f.sessionId !== id));
+    window.setTimeout(() => manualClosingIdsRef.current.delete(id), 2500);
   };
 
   const handleCloseOtherSessions = async (keepId: string) => {
-    const toClose = sessions.filter((s) => s.id !== keepId);
+    const toClose = sessionsRef.current.filter((s) => s.id !== keepId);
     for (const s of toClose) {
-      await window.aiterm.sshDisconnect(s.id);
+      manualClosingIdsRef.current.add(s.id);
+      bumpSessionGen(s.id);
+      await window.aiterm.sshCancelConnect(s.id).catch(() => {});
+      await window.aiterm.sshDisconnect(s.id).catch(() => {});
       sessionHostMapRef.current.delete(s.id);
+      window.setTimeout(() => manualClosingIdsRef.current.delete(s.id), 2500);
     }
     setSessions((prev) => prev.filter((s) => s.id === keepId));
     setActiveSessionId(keepId);
@@ -863,6 +1203,12 @@ export default function App() {
               onUpdateTerminalAppearance={handleUpdateTerminalAppearance}
               onOpenAppearanceSettings={() => openSettingsModal('appearance')}
               onAfterCommandExecuted={() => setSftpRefreshSignal((n) => n + 1)}
+              onStopConnect={handleStopConnect}
+              onRetryReconnectNow={handleRetryReconnectNow}
+              onRestartSession={handleRestartSession}
+              onCloseSession={handleCloseSession}
+              onEditSessionConfig={handleEditSessionConfig}
+              hasOpenModal={apiModalOpen || connManagerOpen || sshModalOpen || procModalOpen}
               onToast={toast}
               externalFillText={externalFill}
             />
@@ -889,9 +1235,19 @@ export default function App() {
       {/* 3. Status Bar */}
       <footer className="h-[24px] shrink-0 bg-[#141518] border-t border-[#26282e] px-3 flex items-center justify-between text-[11px] text-[#7a808c]">
         <div className="flex items-center gap-3 min-w-0 overflow-hidden">
-          {activeSession?.connected ? (
+          {activeSession ? (
             <span className="flex items-center gap-1.5 text-[#9a9fa8] shrink-0">
-              <span className="w-1.5 h-1.5 rounded-full bg-[#22c55e]" />
+              <span
+                className={`w-1.5 h-1.5 rounded-full ${
+                  activeSession.status === 'connected'
+                    ? 'bg-[#22c55e]'
+                    : activeSession.status === 'connecting'
+                      ? 'bg-[#3b82f6] animate-pulse'
+                      : activeSession.status === 'reconnecting'
+                        ? 'bg-[#f59e0b] animate-pulse'
+                        : 'bg-[#ef4444]'
+                }`}
+              />
               <span className="font-mono">
                 {activeSession.connectionType === 'serial'
                   ? `${activeSession.host} · ${activeSession.port} bps`
@@ -904,6 +1260,9 @@ export default function App() {
               >
                 {activeSession.connectionType === 'serial' ? 'SERIAL' : activeSession.fileProtocol.toUpperCase()}
               </span>
+              {activeSession.status === 'connecting' && <span className="text-[#60a5fa]">连接中...</span>}
+              {activeSession.status === 'reconnecting' && <span className="text-[#fbbf24]">自动重连中...</span>}
+              {activeSession.status === 'stopped' && <span className="text-[#f87171]">已停止</span>}
             </span>
           ) : (
             <span>未连接服务器</span>
@@ -979,14 +1338,19 @@ export default function App() {
         passwordTemplates={config.passwordTemplates || []}
         defaultFolderId={sshModalDefaultFolder}
         defaultConnectionType={sshModalDefaultConnType}
+        defaultAutoReconnectSec={config.terminalAppearance?.defaultAutoReconnectSec ?? 30}
         editOnly={sshModalEditOnly}
-        connecting={sshConnecting}
+        connecting={false}
         errorMsg={sshError}
-        onClose={() => setSshModalOpen(false)}
+        onClose={() => {
+          editingSessionIdRef.current = null;
+          setSshModalOpen(false);
+        }}
         onConnect={handleConnectSsh}
         onSaveOnly={handleSaveHostOnly}
         onSavePasswordTemplates={handleSavePasswordTemplates}
         onOpenTemplateManager={() => {
+          editingSessionIdRef.current = null;
           setSshModalOpen(false);
           openSettingsModal('templates');
         }}
@@ -999,65 +1363,6 @@ export default function App() {
         onClose={() => setProcModalOpen(false)}
         onToast={toast}
       />
-
-      {/* Active Connecting Progress Modal with Stop/Cancel Button */}
-      {connectingOverlay && (
-        <div
-          data-testid="connecting-modal"
-          className="fixed inset-0 z-[60] bg-black/70 flex items-center justify-center p-4"
-        >
-          <div className="w-full max-w-sm rounded-xl bg-[#1b1d23] border border-[#323642] shadow-[0_20px_60px_rgba(0,0,0,0.85)] p-5 space-y-4">
-            <div className="flex items-start gap-3">
-              <div className="w-9 h-9 rounded-lg bg-[#3b82f6]/15 border border-[#3b82f6]/40 flex items-center justify-center shrink-0">
-                <svg className="w-4 h-4 text-[#60a5fa] animate-spin" viewBox="0 0 24 24" fill="none">
-                  <circle className="opacity-25" cx="12" cy="12" r="10" stroke="currentColor" strokeWidth="3" />
-                  <path
-                    className="opacity-90"
-                    fill="currentColor"
-                    d="M4 12a8 8 0 018-8v3a5 5 0 00-5 5H4z"
-                  />
-                </svg>
-              </div>
-              <div className="min-w-0 flex-1">
-                <div className="text-[13px] font-semibold text-[#eceef1] truncate">
-                  正在连接 · {connectingOverlay.name}
-                </div>
-                <div className="text-[11px] font-mono text-[#9a9fa8] mt-0.5 truncate">
-                  {connectingOverlay.target}
-                </div>
-                <div className="flex items-center gap-2 mt-1.5 text-[11px] text-[#7a808c]">
-                  <span className="px-1.5 py-0.5 rounded bg-[#141518] border border-[#26282e] font-mono text-[10px] text-[#93c5fd]">
-                    {connectingOverlay.protocolLabel}
-                  </span>
-                  <span className="font-mono tabular-nums">
-                    已耗时 {connectElapsedSec}s / 超时上限 {connectingOverlay.timeoutSec}s
-                  </span>
-                </div>
-              </div>
-            </div>
-
-            <div className="h-1.5 w-full rounded-full bg-[#121317] overflow-hidden border border-[#26282e]">
-              <div
-                className="h-full bg-[#3b82f6] transition-all duration-300"
-                style={{
-                  width: `${Math.min(100, Math.max(8, (connectElapsedSec / Math.max(1, connectingOverlay.timeoutSec)) * 100))}%`
-                }}
-              />
-            </div>
-
-            <div className="flex items-center justify-between pt-1">
-              <span className="text-[11px] text-[#7a808c]">正在进行握手与认证，可随时中断</span>
-              <button
-                type="button"
-                onClick={handleCancelConnecting}
-                className="px-3.5 py-1.5 rounded-lg border border-[#ef4444]/60 bg-[#ef4444]/15 hover:bg-[#ef4444]/25 text-[#fca5a5] hover:text-white text-xs font-medium transition-colors"
-              >
-                停止连接
-              </button>
-            </div>
-          </div>
-        </div>
-      )}
 
       {/* 5. Toasts */}
       <div className="fixed bottom-8 right-4 z-50 flex flex-col gap-2 pointer-events-none">

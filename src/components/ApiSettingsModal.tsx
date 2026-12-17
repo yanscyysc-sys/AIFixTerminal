@@ -100,8 +100,13 @@ export const ApiSettingsModal: React.FC<Props> = ({
   const currentBgImage = terminalAppearance?.backgroundImage || '';
   const currentBgOpacity =
     typeof terminalAppearance?.backgroundOpacity === 'number' ? terminalAppearance.backgroundOpacity : 0.22;
+  const currentDefaultReconnect =
+    typeof terminalAppearance?.defaultAutoReconnectSec === 'number'
+      ? terminalAppearance.defaultAutoReconnectSec
+      : 30;
   const [hexInput, setHexInput] = useState(currentBgColor);
   const [aiHexInput, setAiHexInput] = useState(currentAiCardBg);
+  const [reconnectInput, setReconnectInput] = useState(String(currentDefaultReconnect));
 
   // Password Template editor state
   const [editingTplId, setEditingTplId] = useState<string | null>(null);
@@ -121,8 +126,22 @@ export const ApiSettingsModal: React.FC<Props> = ({
       setTestMsg(null);
       setHexInput(terminalAppearance?.backgroundColor || DEFAULT_TERMINAL_BG);
       setAiHexInput(terminalAppearance?.aiCardBg || DEFAULT_AI_CARD_BG);
+      setReconnectInput(
+        String(
+          typeof terminalAppearance?.defaultAutoReconnectSec === 'number'
+            ? terminalAppearance.defaultAutoReconnectSec
+            : 30
+        )
+      );
     }
-  }, [open, initialTab, config, terminalAppearance?.backgroundColor, terminalAppearance?.aiCardBg]);
+  }, [
+    open,
+    initialTab,
+    config,
+    terminalAppearance?.backgroundColor,
+    terminalAppearance?.aiCardBg,
+    terminalAppearance?.defaultAutoReconnectSec
+  ]);
 
   if (!open) return null;
 
@@ -620,6 +639,37 @@ export const ApiSettingsModal: React.FC<Props> = ({
                     <span className="font-mono w-10 text-right">{Math.round(currentBgOpacity * 100)}%</span>
                   </div>
                 )}
+              </div>
+
+              {/* Connection & Auto-Reconnect Default */}
+              <div className="pt-3 border-t border-[#26282e]">
+                <div className="flex items-center justify-between gap-3 p-3 rounded-lg bg-[#101114] border border-[#26282e]">
+                  <div className="min-w-0">
+                    <div className="font-medium text-[#eceef1]">连接与断线自动重连（全局默认）</div>
+                    <div className="text-[11px] text-[#7a808c] mt-0.5">
+                      网络抖动或设备重启断线后，后台静默无缝重连的超时上限（0~300 秒，填 0 关闭；超时后自动进入停止提示）
+                    </div>
+                  </div>
+                  <div className="flex items-center gap-1.5 shrink-0">
+                    <input
+                      type="number"
+                      min={0}
+                      max={300}
+                      value={reconnectInput}
+                      onChange={(e) => {
+                        const raw = e.target.value;
+                        setReconnectInput(raw);
+                        const num = parseInt(raw, 10);
+                        if (Number.isFinite(num)) {
+                          const clamped = Math.max(0, Math.min(300, num));
+                          onUpdateTerminalAppearance({ defaultAutoReconnectSec: clamped });
+                        }
+                      }}
+                      className="w-20 px-2.5 py-1.5 rounded-md bg-[#18191d] border border-[#26282e] focus:border-[#3b82f6] outline-none font-mono text-xs text-[#eceef1] text-center"
+                    />
+                    <span className="text-[11px] text-[#7a808c]">秒</span>
+                  </div>
+                </div>
               </div>
 
               {/* Config storage path info */}

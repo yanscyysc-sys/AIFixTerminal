@@ -140,12 +140,21 @@ export const SftpSidebar: React.FC<Props> = ({
     }
   }, []);
 
-  // Initial load on new SSH session & immediate sync whenever followCwd is ON (or re-enabled!)
+  // Initial load on new SSH session & immediate sync whenever followCwd is ON (or re-enabled / reconnected!)
   useEffect(() => {
-    if (!session || !session.connected || session.connectionType === 'serial') {
+    if (!session || session.connectionType === 'serial') {
       setDirMap({});
       setExpanded(new Set());
       lastSessionIdRef.current = session?.id || null;
+      return;
+    }
+    if (!session.connected) {
+      // Keep existing tree visible during brief background auto-reconnect; clear only if switching to a brand new connecting tab
+      if (lastSessionIdRef.current !== session.id) {
+        setDirMap({});
+        setExpanded(new Set());
+        lastSessionIdRef.current = null;
+      }
       return;
     }
     const target = session.cwd || '/';
@@ -157,6 +166,8 @@ export const SftpSidebar: React.FC<Props> = ({
       setPathInput(target);
       setExpanded(new Set([target]));
       loadDirectory(target);
+    } else if (!dirMapRef.current[rootPath]) {
+      loadDirectory(rootPath);
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [session?.id, session?.connected, session?.connectionType, session?.cwd, followCwd]);

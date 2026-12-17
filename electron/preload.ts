@@ -94,7 +94,7 @@ const api = {
     ipcRenderer.on('ssh:cwd', handler);
     return () => ipcRenderer.removeListener('ssh:cwd', handler);
   },
-  onSshClosed: (cb: (payload: { sessionId: string }) => void) => {
+  onSshClosed: (cb: (payload: { sessionId: string; reason?: string }) => void) => {
     const handler = (_e: any, payload: any) => cb(payload);
     ipcRenderer.on('ssh:closed', handler);
     return () => ipcRenderer.removeListener('ssh:closed', handler);

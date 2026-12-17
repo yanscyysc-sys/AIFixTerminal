@@ -35,6 +35,7 @@ export interface SavedHost {
   host: string;
   port: number;
   connectTimeoutSec?: number;
+  autoReconnectSec?: number;
   username: string;
   authType: 'password' | 'privateKey';
   password?: string;
@@ -76,6 +77,7 @@ export interface TerminalAppearance {
   aiCardBg?: string;
   backgroundImage: string;
   backgroundOpacity: number;
+  defaultAutoReconnectSec?: number;
 }
 
 export interface PasswordTemplate {
@@ -156,7 +158,8 @@ const DEFAULT_CONFIG: AppConfig = {
   favorites: {},
   terminalAppearance: {
     backgroundImage: '',
-    backgroundOpacity: 0.22
+    backgroundOpacity: 0.22,
+    defaultAutoReconnectSec: 30
   }
 };
 
@@ -261,7 +264,12 @@ class ConfigStore {
             backgroundOpacity:
               typeof raw.terminalAppearance?.backgroundOpacity === 'number'
                 ? raw.terminalAppearance.backgroundOpacity
-                : 0.22
+                : 0.22,
+            defaultAutoReconnectSec:
+              typeof raw.terminalAppearance?.defaultAutoReconnectSec === 'number' &&
+              Number.isFinite(raw.terminalAppearance.defaultAutoReconnectSec)
+                ? Math.max(0, Math.min(300, Math.round(raw.terminalAppearance.defaultAutoReconnectSec)))
+                : 30
           }
         };
         return merged;
@@ -274,7 +282,8 @@ class ConfigStore {
       backgroundColor: DEFAULT_TERMINAL_BG,
       aiCardBg: DEFAULT_AI_CARD_BG,
       backgroundImage: '',
-      backgroundOpacity: 0.22
+      backgroundOpacity: 0.22,
+      defaultAutoReconnectSec: 30
     };
     return fresh;
   }
@@ -343,6 +352,10 @@ class ConfigStore {
   }
 
   saveTerminalAppearance(patch: Partial<TerminalAppearance>): TerminalAppearance {
+    const rawReconnect =
+      typeof patch.defaultAutoReconnectSec === 'number' && Number.isFinite(patch.defaultAutoReconnectSec)
+        ? patch.defaultAutoReconnectSec
+        : (this.data.terminalAppearance?.defaultAutoReconnectSec ?? 30);
     this.data.terminalAppearance = {
       backgroundColor: patch.backgroundColor ?? this.data.terminalAppearance?.backgroundColor ?? DEFAULT_TERMINAL_BG,
       aiCardBg: patch.aiCardBg ?? this.data.terminalAppearance?.aiCardBg ?? DEFAULT_AI_CARD_BG,
@@ -350,7 +363,8 @@ class ConfigStore {
       backgroundOpacity:
         typeof patch.backgroundOpacity === 'number'
           ? patch.backgroundOpacity
-          : (this.data.terminalAppearance?.backgroundOpacity ?? 0.22)
+          : (this.data.terminalAppearance?.backgroundOpacity ?? 0.22),
+      defaultAutoReconnectSec: Math.max(0, Math.min(300, Math.round(rawReconnect)))
     };
     this.persist();
     return this.data.terminalAppearance;
