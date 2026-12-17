@@ -80,7 +80,7 @@ AITerminal/
 
 ## 下载与安装
 
-前往 [GitHub Releases](../../releases) 下载最新 Windows x64 安装包或便携版：
+前往 [GitHub Releases](https://github.com/yanscyysc-sys/AIFixTerminal/releases) 下载最新 Windows x64 安装包或便携版：
 
 | 版本类型 | 文件名 | 适用场景 | 配置文件存储位置 |
 | --- | --- | --- | --- |
@@ -133,6 +133,10 @@ AITerminal/
 ### 启动与构建命令
 
 ```bash
+# 0. 克隆仓库
+git clone https://github.com/yanscyysc-sys/AIFixTerminal.git
+cd AIFixTerminal
+
 # 1. 安装依赖
 npm install
 
