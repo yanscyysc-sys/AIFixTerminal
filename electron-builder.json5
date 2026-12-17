@@ -1,0 +1,46 @@
+{
+  appId: "com.aiterminal.desktop",
+  productName: "AITerminal",
+  directories: {
+    output: "release",
+    buildResources: "build"
+  },
+  files: [
+    "dist/**/*",
+    "dist-electron/main.js",
+    "dist-electron/preload.js",
+    "package.json",
+    "!node_modules/**/*",
+    "!electerm/**/*"
+  ],
+  asar: true,
+  npmRebuild: false,
+  includeSubNodeModules: false,
+  asarUnpack: [
+    "dist/monaco/**/*"
+  ],
+  win: {
+    signAndEditExecutable: false,
+    target: [
+      {
+        target: "portable",
+        arch: ["x64"]
+      },
+      {
+        target: "nsis",
+        arch: ["x64"]
+      }
+    ],
+    icon: "build/icon.png"
+  },
+  portable: {
+    artifactName: "${productName}-${version}-x64-Portable.${ext}"
+  },
+  nsis: {
+    artifactName: "${productName}-${version}-x64-Setup.${ext}",
+    oneClick: false,
+    allowToChangeInstallationDirectory: true,
+    createDesktopShortcut: true,
+    createStartMenuShortcut: true
+  }
+}
