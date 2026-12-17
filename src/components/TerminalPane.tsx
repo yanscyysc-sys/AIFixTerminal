@@ -379,6 +379,7 @@ export const TerminalPane = forwardRef<TerminalPaneHandle, Props>(({
   const onRestartSessionRef = useRef(onRestartSession);
   const onCloseSessionRef = useRef(onCloseSession);
   const onToastRef = useRef(onToast);
+  const lastRestartAtRef = useRef<Map<string, number>>(new Map());
 
   const remoteBinsSet = useMemo(() => new Set(session?.remoteBins || []), [session?.remoteBins]);
   const remoteBinsSetRef = useRef(remoteBinsSet);
@@ -1062,22 +1063,36 @@ export const TerminalPane = forwardRef<TerminalPaneHandle, Props>(({
         // MobaXterm-style stopped session hotkeys: R = restart, Enter = close tab, S = save output
         const curStatus = sessionRef.current?.status;
         if (curStatus === 'stopped') {
+          if (e.repeat) {
+            e.preventDefault();
+            e.stopPropagation();
+            e.stopImmediatePropagation?.();
+            return false;
+          }
           if (!e.ctrlKey && !e.altKey && !e.metaKey) {
             if (lowerKey === 'r') {
               e.preventDefault();
               e.stopPropagation();
-              onRestartSessionRef.current(sid);
+              e.stopImmediatePropagation?.();
+              const now = Date.now();
+              const prevAt = lastRestartAtRef.current.get(sid) || 0;
+              if (now - prevAt >= 500) {
+                lastRestartAtRef.current.set(sid, now);
+                onRestartSessionRef.current(sid);
+              }
               return false;
             }
             if (e.key === 'Enter') {
               e.preventDefault();
               e.stopPropagation();
+              e.stopImmediatePropagation?.();
               onCloseSessionRef.current(sid);
               return false;
             }
             if (lowerKey === 's') {
               e.preventDefault();
               e.stopPropagation();
+              e.stopImmediatePropagation?.();
               handleSaveTerminalOutputRef.current(sid);
               return false;
             }
@@ -1324,7 +1339,7 @@ export const TerminalPane = forwardRef<TerminalPaneHandle, Props>(({
   useEffect(() => {
     if (!session || session.status !== 'stopped' || hasOpenModal || searchOpen || cmdToolOpen) return;
     const onKey = (e: KeyboardEvent) => {
-      if (e.defaultPrevented || e.isComposing || e.ctrlKey || e.altKey || e.metaKey) return;
+      if (e.defaultPrevented || e.isComposing || e.repeat || e.ctrlKey || e.altKey || e.metaKey) return;
       const target = e.target as HTMLElement | null;
       if (target) {
         // xterm's own helper textarea is already handled by attachCustomKeyEventHandler
@@ -1335,12 +1350,23 @@ export const TerminalPane = forwardRef<TerminalPaneHandle, Props>(({
       const lower = (e.key || '').toLowerCase();
       if (lower === 'r') {
         e.preventDefault();
-        onRestartSessionRef.current(session.id);
+        e.stopPropagation();
+        e.stopImmediatePropagation?.();
+        const now = Date.now();
+        const prevAt = lastRestartAtRef.current.get(session.id) || 0;
+        if (now - prevAt >= 500) {
+          lastRestartAtRef.current.set(session.id, now);
+          onRestartSessionRef.current(session.id);
+        }
       } else if (e.key === 'Enter') {
         e.preventDefault();
+        e.stopPropagation();
+        e.stopImmediatePropagation?.();
         onCloseSessionRef.current(session.id);
       } else if (lower === 's') {
         e.preventDefault();
+        e.stopPropagation();
+        e.stopImmediatePropagation?.();
         handleSaveTerminalOutputRef.current(session.id);
       }
     };

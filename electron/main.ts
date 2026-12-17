@@ -40,6 +40,9 @@ function createWindow(): void {
   }
 
   mainWindow.on('closed', () => {
+    sshManager.disconnectAll();
+    ftpManager.disconnectAll();
+    serialManager.disconnectAll();
     mainWindow = null;
   });
 }
@@ -186,33 +189,40 @@ function registerIpc(): void {
     const requestedProto: FileProtocol =
       opts.fileProtocol === 'ftp' ? 'ftp' : opts.fileProtocol === 'scp' ? 'scp' : 'sftp';
     const sshRes = await sshManager.connect({ ...opts, fileProtocol: requestedProto });
-    const effectiveProto: FileProtocol =
-      requestedProto === 'sftp' && sshRes.sftpFallbackToScp ? 'scp' : requestedProto;
-    sessionFileProtocol.set(opts.sessionId, effectiveProto);
+    try {
+      const effectiveProto: FileProtocol =
+        requestedProto === 'sftp' && sshRes.sftpFallbackToScp ? 'scp' : requestedProto;
+      sessionFileProtocol.set(opts.sessionId, effectiveProto);
 
-    let fileProtocolWarning: string | undefined;
-    if (requestedProto === 'sftp' && sshRes.sftpFallbackToScp) {
-      fileProtocolWarning = '远端服务器未开启 SFTP 子系统，已自动切换为 SCP 兼容模式';
-    } else if (effectiveProto === 'ftp') {
-      try {
-        const useSame = opts.ftpSameAsSsh !== false;
-        await ftpManager.connect(opts.sessionId, {
-          host: opts.host,
-          port: Number(opts.ftpPort) || 21,
-          user: useSame ? opts.username : (opts.ftpUsername || opts.username),
-          password: useSame ? (opts.password || '') : (opts.ftpPassword || ''),
-          secure: Boolean(opts.ftpSecure)
-        });
-      } catch (err: any) {
-        fileProtocolWarning = `FTP (${opts.host}:${opts.ftpPort || 21}) 连接失败：${err?.message || err}`;
+      let fileProtocolWarning: string | undefined;
+      if (requestedProto === 'sftp' && sshRes.sftpFallbackToScp) {
+        fileProtocolWarning = '远端服务器未开启 SFTP 子系统，已自动切换为 SCP 兼容模式';
+      } else if (effectiveProto === 'ftp') {
+        try {
+          const useSame = opts.ftpSameAsSsh !== false;
+          await ftpManager.connect(opts.sessionId, {
+            host: opts.host,
+            port: Number(opts.ftpPort) || 21,
+            user: useSame ? opts.username : (opts.ftpUsername || opts.username),
+            password: useSame ? (opts.password || '') : (opts.ftpPassword || ''),
+            secure: Boolean(opts.ftpSecure)
+          });
+        } catch (err: any) {
+          fileProtocolWarning = `FTP (${opts.host}:${opts.ftpPort || 21}) 连接失败：${err?.message || err}`;
+        }
       }
-    }
 
-    return {
-      ...sshRes,
-      fileProtocol: effectiveProto,
-      fileProtocolWarning
-    };
+      return {
+        ...sshRes,
+        fileProtocol: effectiveProto,
+        fileProtocolWarning
+      };
+    } catch (err) {
+      sessionFileProtocol.delete(opts.sessionId);
+      ftpManager.disconnect(opts.sessionId);
+      sshManager.disconnect(opts.sessionId);
+      throw err;
+    }
   });
   // Serial Port (COM)
   ipcMain.handle('serial:listPorts', () => serialManager.listPorts());
@@ -238,6 +248,7 @@ function registerIpc(): void {
     }
     sessionFileProtocol.delete(sessionId);
     ftpManager.disconnect(sessionId);
+    sshManager.cancelConnect(sessionId);
     return sshManager.disconnect(sessionId);
   });
   ipcMain.on('ssh:write', (_e, { sessionId, data }) => {
@@ -331,6 +342,12 @@ app.whenReady().then(() => {
   app.on('activate', () => {
     if (BrowserWindow.getAllWindows().length === 0) createWindow();
   });
+});
+
+app.on('before-quit', () => {
+  sshManager.disconnectAll();
+  ftpManager.disconnectAll();
+  serialManager.disconnectAll();
 });
 
 app.on('window-all-closed', () => {

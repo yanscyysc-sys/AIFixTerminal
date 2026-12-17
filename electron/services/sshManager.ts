@@ -139,9 +139,134 @@ function shellEscape(p: string): string {
 
 export class SshManager extends EventEmitter {
   private sessions = new Map<string, SessionState>();
-  private pendingConnects = new Map<string, { cancel: () => void }>();
+  private pendingConnects = new Map<string, { epoch: number; cancel: () => void }>();
+  private sessionClients = new Map<string, Set<Client>>();
+  private connectEpoch = new Map<string, number>();
+
+  getActiveClientCount(): number {
+    let total = 0;
+    for (const set of this.sessionClients.values()) {
+      total += set.size;
+    }
+    return total;
+  }
+
+  private registerClient(sessionId: string, client: Client): void {
+    let set = this.sessionClients.get(sessionId);
+    if (!set) {
+      set = new Set<Client>();
+      this.sessionClients.set(sessionId, set);
+    }
+    set.add(client);
+    client.once('close', () => {
+      this.unregisterClient(sessionId, client);
+    });
+  }
+
+  private unregisterClient(sessionId: string, client: Client): void {
+    const set = this.sessionClients.get(sessionId);
+    if (!set) return;
+    set.delete(client);
+    if (set.size === 0) {
+      this.sessionClients.delete(sessionId);
+    }
+  }
+
+  private destroyClientResources(
+    sessionId: string,
+    client: Client,
+    shell?: ClientChannel | null,
+    sftp?: SFTPWrapper | null,
+    graceful = false
+  ): void {
+    if (sftp) {
+      try {
+        sftp.end();
+      } catch {
+        // ignore
+      }
+    }
+    if (shell) {
+      try {
+        shell.end();
+      } catch {
+        // ignore
+      }
+      try {
+        shell.close();
+      } catch {
+        // ignore
+      }
+      try {
+        shell.destroy();
+      } catch {
+        // ignore
+      }
+    }
+
+    const sock: any = (client as any)._sock;
+    const hardDestroy = () => {
+      try {
+        client.destroy();
+      } catch {
+        // ignore
+      }
+      try {
+        if (sock && typeof sock.destroy === 'function' && !sock.destroyed) {
+          sock.destroy();
+        }
+      } catch {
+        // ignore
+      }
+      this.unregisterClient(sessionId, client);
+    };
+
+    try {
+      client.end();
+    } catch {
+      // ignore
+    }
+
+    if (!graceful) {
+      hardDestroy();
+    } else {
+      const t = setTimeout(hardDestroy, 80);
+      if (typeof t.unref === 'function') t.unref();
+    }
+  }
+
+  private forceTeardownSession(sessionId: string, graceful = false): void {
+    const pending = this.pendingConnects.get(sessionId);
+    if (pending) {
+      this.pendingConnects.delete(sessionId);
+      try {
+        pending.cancel();
+      } catch {
+        // ignore
+      }
+    }
+
+    const state = this.sessions.get(sessionId);
+    if (state) {
+      state.closingManually = true;
+      state.connected = false;
+      this.sessions.delete(sessionId);
+      this.destroyClientResources(sessionId, state.client, state.shell, state.sftp, graceful);
+    }
+
+    const tracked = this.sessionClients.get(sessionId);
+    if (tracked && tracked.size > 0) {
+      for (const c of Array.from(tracked)) {
+        if (!state || c !== state.client) {
+          this.destroyClientResources(sessionId, c, null, null, graceful);
+        }
+      }
+    }
+  }
 
   cancelConnect(sessionId: string): boolean {
+    const nextEpoch = (this.connectEpoch.get(sessionId) || 0) + 1;
+    this.connectEpoch.set(sessionId, nextEpoch);
     const pending = this.pendingConnects.get(sessionId);
     if (!pending) return false;
     this.pendingConnects.delete(sessionId);
@@ -157,6 +282,8 @@ export class SshManager extends EventEmitter {
     if (state.closedEmitted || state.closingManually) return;
     state.closedEmitted = true;
     state.connected = false;
+    // Immediately destroy shell, sftp, client, and underlying TCP socket so no orphaned ESTABLISHED socket remains
+    this.destroyClientResources(state.id, state.client, state.shell, state.sftp, false);
     if (this.sessions.get(state.id) === state) {
       this.sessions.delete(state.id);
     }
@@ -177,10 +304,13 @@ export class SshManager extends EventEmitter {
     remoteBins: string[];
     remoteHistory: string[];
   }> {
-    this.cancelConnect(opts.sessionId);
-    this.disconnect(opts.sessionId);
+    const epoch = (this.connectEpoch.get(opts.sessionId) || 0) + 1;
+    this.connectEpoch.set(opts.sessionId, epoch);
+    this.forceTeardownSession(opts.sessionId, true);
 
     const client = new Client();
+    this.registerClient(opts.sessionId, client);
+
     const defaultHome = opts.username === 'root' ? '/root' : `/home/${opts.username}`;
     const state: SessionState = {
       id: opts.sessionId,
@@ -202,320 +332,340 @@ export class SshManager extends EventEmitter {
       closedEmitted: false
     };
 
-    const timeoutSec = Math.max(2, Math.min(300, Number(opts.connectTimeoutSec) || 60));
-    const connectConfig: any = {
-      host: opts.host,
-      port: opts.port || 22,
-      username: opts.username,
-      readyTimeout: timeoutSec * 1000,
-      keepaliveInterval: 5000,
-      keepaliveCountMax: 2,
-      algorithms: {
-        kex: [
-          'curve25519-sha256',
-          'curve25519-sha256@libssh.org',
-          'ecdh-sha2-nistp256',
-          'ecdh-sha2-nistp384',
-          'ecdh-sha2-nistp521',
-          'diffie-hellman-group-exchange-sha256',
-          'diffie-hellman-group14-sha256',
-          'diffie-hellman-group15-sha512',
-          'diffie-hellman-group16-sha512',
-          'diffie-hellman-group17-sha512',
-          'diffie-hellman-group18-sha512',
-          'diffie-hellman-group14-sha1',
-          'diffie-hellman-group-exchange-sha1',
-          'diffie-hellman-group1-sha1'
-        ],
-        serverHostKey: [
-          'ssh-ed25519',
-          'ecdsa-sha2-nistp256',
-          'ecdsa-sha2-nistp384',
-          'ecdsa-sha2-nistp521',
-          'rsa-sha2-512',
-          'rsa-sha2-256',
-          'ssh-rsa',
-          'ssh-dss'
-        ],
-        cipher: [
-          'aes128-gcm@openssh.com',
-          'aes256-gcm@openssh.com',
-          'aes128-ctr',
-          'aes192-ctr',
-          'aes256-ctr',
-          'aes256-cbc',
-          'aes192-cbc',
-          'aes128-cbc',
-          '3des-cbc'
-        ],
-        hmac: [
-          'hmac-sha2-256-etm@openssh.com',
-          'hmac-sha2-512-etm@openssh.com',
-          'hmac-sha2-256',
-          'hmac-sha2-512',
-          'hmac-sha1'
-        ]
-      }
-    };
-
-    if (opts.authType === 'privateKey' && opts.privateKeyPath) {
-      connectConfig.privateKey = fs.readFileSync(opts.privateKeyPath);
-      if (opts.passphrase) connectConfig.passphrase = opts.passphrase;
-    } else {
-      connectConfig.password = opts.password || '';
-      connectConfig.tryKeyboard = true;
-    }
-
     let cancelled = false;
     let hardTimer: NodeJS.Timeout | null = null;
+    const isStale = (): boolean => cancelled || this.connectEpoch.get(opts.sessionId) !== epoch;
 
-    await new Promise<void>((resolve, reject) => {
-      let settled = false;
-      const finishReject = (err: Error) => {
-        if (settled) return;
-        settled = true;
-        if (hardTimer) {
-          clearTimeout(hardTimer);
-          hardTimer = null;
-        }
+    const cleanupAttempt = () => {
+      if (hardTimer) {
+        clearTimeout(hardTimer);
+        hardTimer = null;
+      }
+      state.closingManually = true;
+      state.connected = false;
+      if (this.sessions.get(opts.sessionId) === state) {
+        this.sessions.delete(opts.sessionId);
+      }
+      if (this.pendingConnects.get(opts.sessionId)?.epoch === epoch) {
         this.pendingConnects.delete(opts.sessionId);
-        try {
-          client.end();
-          client.destroy();
-        } catch {
-          // ignore
+      }
+      this.destroyClientResources(opts.sessionId, client, state.shell, state.sftp, false);
+    };
+
+    try {
+      const timeoutSec = Math.max(2, Math.min(300, Number(opts.connectTimeoutSec) || 60));
+      const connectConfig: any = {
+        host: opts.host,
+        port: opts.port || 22,
+        username: opts.username,
+        readyTimeout: timeoutSec * 1000,
+        keepaliveInterval: 5000,
+        keepaliveCountMax: 2,
+        algorithms: {
+          kex: [
+            'curve25519-sha256',
+            'curve25519-sha256@libssh.org',
+            'ecdh-sha2-nistp256',
+            'ecdh-sha2-nistp384',
+            'ecdh-sha2-nistp521',
+            'diffie-hellman-group-exchange-sha256',
+            'diffie-hellman-group14-sha256',
+            'diffie-hellman-group15-sha512',
+            'diffie-hellman-group16-sha512',
+            'diffie-hellman-group17-sha512',
+            'diffie-hellman-group18-sha512',
+            'diffie-hellman-group14-sha1',
+            'diffie-hellman-group-exchange-sha1',
+            'diffie-hellman-group1-sha1'
+          ],
+          serverHostKey: [
+            'ssh-ed25519',
+            'ecdsa-sha2-nistp256',
+            'ecdsa-sha2-nistp384',
+            'ecdsa-sha2-nistp521',
+            'rsa-sha2-512',
+            'rsa-sha2-256',
+            'ssh-rsa',
+            'ssh-dss'
+          ],
+          cipher: [
+            'aes128-gcm@openssh.com',
+            'aes256-gcm@openssh.com',
+            'aes128-ctr',
+            'aes192-ctr',
+            'aes256-ctr',
+            'aes256-cbc',
+            'aes192-cbc',
+            'aes128-cbc',
+            '3des-cbc'
+          ],
+          hmac: [
+            'hmac-sha2-256-etm@openssh.com',
+            'hmac-sha2-512-etm@openssh.com',
+            'hmac-sha2-256',
+            'hmac-sha2-512',
+            'hmac-sha1'
+          ]
         }
-        reject(err);
       };
 
+      if (opts.authType === 'privateKey' && opts.privateKeyPath) {
+        connectConfig.privateKey = fs.readFileSync(opts.privateKeyPath);
+        if (opts.passphrase) connectConfig.passphrase = opts.passphrase;
+      } else {
+        connectConfig.password = opts.password || '';
+        connectConfig.tryKeyboard = true;
+      }
+
+      await new Promise<void>((resolve, reject) => {
+        let settled = false;
+        const finishReject = (err: Error) => {
+          if (settled) return;
+          settled = true;
+          if (hardTimer) {
+            clearTimeout(hardTimer);
+            hardTimer = null;
+          }
+          cleanupAttempt();
+          reject(err);
+        };
+
+        this.pendingConnects.set(opts.sessionId, {
+          epoch,
+          cancel: () => {
+            cancelled = true;
+            finishReject(new Error('USER_CANCELLED'));
+          }
+        });
+
+        // Hard outer timeout guard (covers DNS/TCP SYN stalls that ssh2 readyTimeout might not fire quickly on)
+        hardTimer = setTimeout(() => {
+          finishReject(new Error(`连接超时（已超过 ${timeoutSec} 秒）`));
+        }, timeoutSec * 1000 + 500);
+
+        client.on('keyboard-interactive', (_name, _inst, _lang, prompts, finish) => {
+          finish(prompts.map(() => opts.password || ''));
+        });
+        client.once('ready', () => {
+          if (settled) return;
+          if (isStale()) {
+            finishReject(new Error('USER_CANCELLED'));
+            return;
+          }
+          settled = true;
+          if (hardTimer) {
+            clearTimeout(hardTimer);
+            hardTimer = null;
+          }
+          try {
+            (client as any)._sock?.setKeepAlive?.(true, 5000);
+          } catch {
+            // ignore
+          }
+          state.connected = true;
+          resolve();
+        });
+        client.on('error', (err) => {
+          state.lastError = err?.message || String(err);
+          if (!settled) {
+            finishReject(err);
+          }
+        });
+        client.on('close', () => {
+          if (!settled) {
+            finishReject(new Error(cancelled ? 'USER_CANCELLED' : state.lastError || 'SSH 连接在握手完成前已关闭'));
+          } else {
+            this.emitClosedOnce(state, state.lastError || 'Software caused connection abort');
+          }
+        });
+        client.connect(connectConfig);
+      });
+
+      if (isStale()) {
+        throw new Error('USER_CANCELLED');
+      }
+
+      this.sessions.set(opts.sessionId, state);
+
+      // Keep cancel hook registered across SFTP/Shell channel open AND bootstrap execCommand!
       this.pendingConnects.set(opts.sessionId, {
+        epoch,
         cancel: () => {
           cancelled = true;
-          finishReject(new Error('USER_CANCELLED'));
+          cleanupAttempt();
         }
       });
 
-      // Hard outer timeout guard (covers DNS/TCP SYN stalls that ssh2 readyTimeout might not fire quickly on)
-      hardTimer = setTimeout(() => {
-        finishReject(new Error(`连接超时（已超过 ${timeoutSec} 秒）`));
-      }, timeoutSec * 1000 + 500);
+      // Open interactive PTY shell (required) & SFTP (optional: auto-fallback to SCP if server lacks sftp-server)
+      const wantSftp = (opts.fileProtocol || 'sftp') === 'sftp';
+      let sftpFallbackToScp = false;
+      const [sftp, shell] = await Promise.all([
+        wantSftp
+          ? new Promise<SFTPWrapper | null>((resolve) => {
+              client.sftp((err, s) => {
+                if (err) {
+                  sftpFallbackToScp = true;
+                  resolve(null);
+                } else {
+                  resolve(s);
+                }
+              });
+            })
+          : Promise.resolve(null),
+        new Promise<ClientChannel>((resolve, reject) => {
+          client.shell(
+            {
+              term: 'xterm-256color',
+              cols: opts.cols || 100,
+              rows: opts.rows || 28
+            },
+            (err, stream) => (err ? reject(err) : resolve(stream))
+          );
+        })
+      ]);
 
-      client.on('keyboard-interactive', (_name, _inst, _lang, prompts, finish) => {
-        finish(prompts.map(() => opts.password || ''));
-      });
-      client.once('ready', () => {
-        if (settled || cancelled) return;
-        settled = true;
-        if (hardTimer) {
-          clearTimeout(hardTimer);
-          hardTimer = null;
-        }
-        state.connected = true;
-        resolve();
-      });
-      client.on('error', (err) => {
-        state.lastError = err?.message || String(err);
-        if (!settled) {
-          finishReject(err);
-        }
-      });
-      client.on('close', () => {
-        if (!settled) {
-          finishReject(new Error(cancelled ? 'USER_CANCELLED' : state.lastError || 'SSH 连接在握手完成前已关闭'));
-        } else {
-          this.emitClosedOnce(state, state.lastError || 'Software caused connection abort');
-        }
-      });
-      client.connect(connectConfig);
-    });
+      state.sftp = sftp;
+      state.shell = shell;
 
-    if (cancelled) {
-      this.pendingConnects.delete(opts.sessionId);
-      try {
-        client.end();
-        client.destroy();
-      } catch {
-        // ignore
+      if (isStale()) {
+        throw new Error('USER_CANCELLED');
       }
-      throw new Error('USER_CANCELLED');
-    }
 
-    this.sessions.set(opts.sessionId, state);
+      shell.on('data', (chunk: Buffer) => {
+        if (state.closingManually || state.closedEmitted) return;
+        const text = chunk.toString('utf-8');
+        this.emit('data', { sessionId: opts.sessionId, data: text });
 
-    // Keep cancel hook active while SFTP / Shell channels open
-    this.pendingConnects.set(opts.sessionId, {
-      cancel: () => {
-        cancelled = true;
-        this.disconnect(opts.sessionId);
-      }
-    });
+        const clean = stripAnsi(text);
+        state.recentOutput = (state.recentOutput + clean).slice(-4000);
 
-    // Open interactive PTY shell (required) & SFTP (optional: auto-fallback to SCP if server lacks sftp-server)
-    const wantSftp = (opts.fileProtocol || 'sftp') === 'sftp';
-    let sftpFallbackToScp = false;
-    const [sftp, shell] = await Promise.all([
-      wantSftp
-        ? new Promise<SFTPWrapper | null>((resolve) => {
-            client.sftp((err, s) => {
-              if (err) {
-                sftpFallbackToScp = true;
-                resolve(null);
-              } else {
-                resolve(s);
-              }
-            });
-          })
-        : Promise.resolve(null),
-      new Promise<ClientChannel>((resolve, reject) => {
-        client.shell(
-          {
-            term: 'xterm-256color',
-            cols: opts.cols || 100,
-            rows: opts.rows || 28
-          },
-          (err, stream) => (err ? reject(err) : resolve(stream))
-        );
-      })
-    ]);
-
-    state.sftp = sftp;
-    state.shell = shell;
-    this.pendingConnects.delete(opts.sessionId);
-
-    if (cancelled) {
-      this.disconnect(opts.sessionId);
-      throw new Error('USER_CANCELLED');
-    }
-
-    shell.on('data', (chunk: Buffer) => {
-      const text = chunk.toString('utf-8');
-      this.emit('data', { sessionId: opts.sessionId, data: text });
-
-      const clean = stripAnsi(text);
-      state.recentOutput = (state.recentOutput + clean).slice(-4000);
-
-      // Detect OSC 7 cwd or standard bash prompt cwd like root@host:/path#
-      // eslint-disable-next-line no-control-regex
-      const osc7 = text.match(/\x1b\]7;file:\/\/[^/]*([^\x07\x1b]+)(?:\x07|\x1b\\)/);
-      if (osc7 && osc7[1]) {
-        const decoded = decodeURIComponent(osc7[1]);
-        if (decoded !== state.cwd) {
-          state.cwd = decoded;
-          this.emit('cwd', { sessionId: opts.sessionId, cwd: decoded });
-        }
-      } else if (state.homeDirResolved) {
-        const lines = clean.split(/\r?\n/);
-        const lastLine = lines[lines.length - 1] || '';
-        const promptMatch = lastLine.match(/^[a-zA-Z0-9_.-]+@[a-zA-Z0-9_.-]+:([/~][^\s#$>]*)[#$>]\s*$/);
-        if (promptMatch && promptMatch[1]) {
-          let detected = promptMatch[1];
-          const homeBase = state.homeDir;
-          if (detected === '~') detected = homeBase;
-          else if (detected.startsWith('~/')) detected = homeBase + detected.slice(1);
-          if (detected !== state.cwd) {
-            state.cwd = detected;
-            this.emit('cwd', { sessionId: opts.sessionId, cwd: detected });
+        // Detect OSC 7 cwd or standard bash prompt cwd like root@host:/path#
+        // eslint-disable-next-line no-control-regex
+        const osc7 = text.match(/\x1b\]7;file:\/\/[^/]*([^\x07\x1b]+)(?:\x07|\x1b\\)/);
+        if (osc7 && osc7[1]) {
+          const decoded = decodeURIComponent(osc7[1]);
+          if (decoded !== state.cwd) {
+            state.cwd = decoded;
+            this.emit('cwd', { sessionId: opts.sessionId, cwd: decoded });
+          }
+        } else if (state.homeDirResolved) {
+          const lines = clean.split(/\r?\n/);
+          const lastLine = lines[lines.length - 1] || '';
+          const promptMatch = lastLine.match(/^[a-zA-Z0-9_.-]+@[a-zA-Z0-9_.-]+:([/~][^\s#$>]*)[#$>]\s*$/);
+          if (promptMatch && promptMatch[1]) {
+            let detected = promptMatch[1];
+            const homeBase = state.homeDir;
+            if (detected === '~') detected = homeBase;
+            else if (detected.startsWith('~/')) detected = homeBase + detected.slice(1);
+            if (detected !== state.cwd) {
+              state.cwd = detected;
+              this.emit('cwd', { sessionId: opts.sessionId, cwd: detected });
+            }
           }
         }
+      });
+
+      shell.stderr?.on('data', (chunk: Buffer) => {
+        if (state.closingManually || state.closedEmitted) return;
+        this.emit('data', { sessionId: opts.sessionId, data: chunk.toString('utf-8') });
+      });
+
+      shell.on('close', () => {
+        this.emitClosedOnce(state, state.lastError || 'Software caused connection abort');
+      });
+
+      // Bootstrap session metadata, PATH binaries & remote shell history in one fast exec
+      let remoteBins: string[] = [];
+      let remoteHistory: string[] = [];
+      let utf8Pty = true;
+      try {
+        const bootOut = await this.execCommand(
+          opts.sessionId,
+          [
+            'echo "===HOME==="; echo "$HOME"',
+            'echo "===PWD==="; pwd',
+            'echo "===UTF8==="; (locale 2>/dev/null | grep -qi "utf-\\?8" && echo "YES") || echo "NO"',
+            'echo "===OS==="; cat /etc/os-release 2>/dev/null | grep -E "^(NAME|VERSION|PRETTY_NAME)=" || uname -sr',
+            'echo "===TZ==="; date +"%Z %z"',
+            'echo "===BINS==="; (bash -lc "compgen -c" 2>/dev/null || ls /usr/bin /bin /usr/local/bin /sbin /usr/sbin 2>/dev/null) | grep -E "^[a-zA-Z0-9._+-]+$" | sort -u | head -n 1500',
+            'echo "===HIST==="; (tail -n 150 ~/.bash_history 2>/dev/null; tail -n 150 ~/.zsh_history 2>/dev/null | sed "s/^: [0-9]*:[0-9]*;//") | grep -v "^$" | tail -n 200'
+          ].join('; '),
+          10000
+        );
+
+        const sections = this.splitSections(bootOut);
+        const homeVal = (sections['HOME'] || '').trim().split(/\r?\n/)[0];
+        const pwdVal = (sections['PWD'] || '').trim().split(/\r?\n/)[0];
+        utf8Pty = (sections['UTF8'] || '').trim().toUpperCase().startsWith('YES');
+        if (homeVal && homeVal.startsWith('/')) state.homeDir = homeVal.replace(/\/+$/, '') || '/';
+        else if (pwdVal && pwdVal.startsWith('/')) state.homeDir = pwdVal.replace(/\/+$/, '') || '/';
+        if (pwdVal && pwdVal.startsWith('/')) state.cwd = pwdVal;
+        state.homeDirResolved = true;
+
+        const osRaw = sections['OS'] || '';
+        const nameM = osRaw.match(/^NAME="?([^"\n]+)"?/m);
+        const verM = osRaw.match(/^VERSION="?([^"\n]+)"?/m);
+        const prettyM = osRaw.match(/^PRETTY_NAME="?([^"\n]+)"?/m);
+        state.osName = nameM ? nameM[1].split(' ')[0] : 'Linux';
+        state.osDetail = verM ? verM[1] : prettyM ? prettyM[1] : osRaw.trim() || 'Linux';
+        state.timezone = (sections['TZ'] || 'UTC').trim().split(/\r?\n/)[0] || 'UTC';
+
+        remoteBins = (sections['BINS'] || '')
+          .split(/\r?\n/)
+          .map((x) => x.trim())
+          .filter(Boolean);
+
+        remoteHistory = Array.from(
+          new Set(
+            (sections['HIST'] || '')
+              .split(/\r?\n/)
+              .map((x) => x.trim())
+              .filter((x) => x && !x.startsWith('#'))
+              .reverse()
+          )
+        );
+      } catch {
+        state.homeDirResolved = true;
       }
-    });
 
-    shell.stderr?.on('data', (chunk: Buffer) => {
-      this.emit('data', { sessionId: opts.sessionId, data: chunk.toString('utf-8') });
-    });
+      if (isStale()) {
+        throw new Error('USER_CANCELLED');
+      }
 
-    shell.on('close', () => {
-      this.emitClosedOnce(state, state.lastError || 'Software caused connection abort');
-    });
+      if (this.pendingConnects.get(opts.sessionId)?.epoch === epoch) {
+        this.pendingConnects.delete(opts.sessionId);
+      }
 
-    // Bootstrap session metadata, PATH binaries & remote shell history in one fast exec
-    let remoteBins: string[] = [];
-    let remoteHistory: string[] = [];
-    let utf8Pty = true;
-    try {
-      const bootOut = await this.execCommand(
-        opts.sessionId,
-        [
-          'echo "===HOME==="; echo "$HOME"',
-          'echo "===PWD==="; pwd',
-          'echo "===UTF8==="; (locale 2>/dev/null | grep -qi "utf-\\?8" && echo "YES") || echo "NO"',
-          'echo "===OS==="; cat /etc/os-release 2>/dev/null | grep -E "^(NAME|VERSION|PRETTY_NAME)=" || uname -sr',
-          'echo "===TZ==="; date +"%Z %z"',
-          'echo "===BINS==="; (bash -lc "compgen -c" 2>/dev/null || ls /usr/bin /bin /usr/local/bin /sbin /usr/sbin 2>/dev/null) | grep -E "^[a-zA-Z0-9._+-]+$" | sort -u | head -n 1500',
-          'echo "===HIST==="; (tail -n 150 ~/.bash_history 2>/dev/null; tail -n 150 ~/.zsh_history 2>/dev/null | sed "s/^: [0-9]*:[0-9]*;//") | grep -v "^$" | tail -n 200'
-        ].join('; '),
-        10000
-      );
-
-      const sections = this.splitSections(bootOut);
-      const homeVal = (sections['HOME'] || '').trim().split(/\r?\n/)[0];
-      const pwdVal = (sections['PWD'] || '').trim().split(/\r?\n/)[0];
-      utf8Pty = (sections['UTF8'] || '').trim().toUpperCase().startsWith('YES');
-      if (homeVal && homeVal.startsWith('/')) state.homeDir = homeVal.replace(/\/+$/, '') || '/';
-      else if (pwdVal && pwdVal.startsWith('/')) state.homeDir = pwdVal.replace(/\/+$/, '') || '/';
-      if (pwdVal && pwdVal.startsWith('/')) state.cwd = pwdVal;
-      state.homeDirResolved = true;
-
-      const osRaw = sections['OS'] || '';
-      const nameM = osRaw.match(/^NAME="?([^"\n]+)"?/m);
-      const verM = osRaw.match(/^VERSION="?([^"\n]+)"?/m);
-      const prettyM = osRaw.match(/^PRETTY_NAME="?([^"\n]+)"?/m);
-      state.osName = nameM ? nameM[1].split(' ')[0] : 'Linux';
-      state.osDetail = verM ? verM[1] : prettyM ? prettyM[1] : osRaw.trim() || 'Linux';
-      state.timezone = (sections['TZ'] || 'UTC').trim().split(/\r?\n/)[0] || 'UTC';
-
-      remoteBins = (sections['BINS'] || '')
-        .split(/\r?\n/)
-        .map((x) => x.trim())
-        .filter(Boolean);
-
-      remoteHistory = Array.from(
-        new Set(
-          (sections['HIST'] || '')
-            .split(/\r?\n/)
-            .map((x) => x.trim())
-            .filter((x) => x && !x.startsWith('#'))
-            .reverse()
-        )
-      );
-    } catch {
-      state.homeDirResolved = true;
+      return {
+        sessionId: opts.sessionId,
+        cwd: state.cwd,
+        osName: state.osName,
+        osDetail: state.osDetail,
+        timezone: state.timezone,
+        utf8Pty,
+        sftpFallbackToScp,
+        remoteBins,
+        remoteHistory
+      };
+    } catch (err) {
+      cleanupAttempt();
+      throw err;
     }
-
-    return {
-      sessionId: opts.sessionId,
-      cwd: state.cwd,
-      osName: state.osName,
-      osDetail: state.osDetail,
-      timezone: state.timezone,
-      utf8Pty,
-      sftpFallbackToScp,
-      remoteBins,
-      remoteHistory
-    };
   }
 
   disconnect(sessionId: string): void {
-    const state = this.sessions.get(sessionId);
-    if (!state) return;
-    state.closingManually = true;
-    state.connected = false;
-    this.sessions.delete(sessionId);
-    try {
-      state.shell?.close();
-    } catch {
-      // ignore
-    }
-    try {
-      state.client.end();
-      state.client.destroy();
-    } catch {
-      // ignore
-    }
+    const nextEpoch = (this.connectEpoch.get(sessionId) || 0) + 1;
+    this.connectEpoch.set(sessionId, nextEpoch);
+    this.forceTeardownSession(sessionId, true);
   }
 
   disconnectAll(): void {
-    for (const id of Array.from(this.sessions.keys())) {
+    const allIds = new Set<string>([
+      ...Array.from(this.sessions.keys()),
+      ...Array.from(this.pendingConnects.keys()),
+      ...Array.from(this.sessionClients.keys())
+    ]);
+    for (const id of allIds) {
       this.disconnect(id);
     }
   }

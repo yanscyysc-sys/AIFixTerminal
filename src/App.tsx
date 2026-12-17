@@ -120,6 +120,7 @@ export default function App() {
   const configRef = useRef<AppConfig>(config);
   const activeSessionIdRef = useRef<string | null>(activeSessionId);
   const manualClosingIdsRef = useRef<Set<string>>(new Set());
+  const restartingIdsRef = useRef<Set<string>>(new Set());
   const sessionGenRef = useRef<Map<string, number>>(new Map());
   const reconnectWaitersRef = useRef<Map<string, { timer: number; wake: () => void }>>(new Map());
   const editingSessionIdRef = useRef<string | null>(null);
@@ -364,6 +365,12 @@ export default function App() {
         )
       );
 
+      // Ensure any half-dead client/socket on Electron main is completely destroyed before retry #1
+      await window.aiterm.sshDisconnect(sessionId).catch(() => {});
+      if (sessionGenRef.current.get(sessionId) !== myGen || manualClosingIdsRef.current.has(sessionId)) {
+        return;
+      }
+
       // Brief settle delay (500ms, wakeable via "立即重试") so network/socket teardown settles and UI reflects reconnecting
       const initialWait = Math.min(500, Math.max(0, deadlineAt - Date.now()));
       if (initialWait > 0) {
@@ -474,6 +481,13 @@ export default function App() {
       }
 
       try {
+        if (mode === 'restart') {
+          await window.aiterm.sshCancelConnect(sessionId).catch(() => {});
+          await window.aiterm.sshDisconnect(sessionId).catch(() => {});
+          if (sessionGenRef.current.get(sessionId) !== myGen || manualClosingIdsRef.current.has(sessionId)) {
+            return;
+          }
+        }
         const result = await connectBackendForHost(sessionId, host, timeoutSec);
         if (sessionGenRef.current.get(sessionId) !== myGen || manualClosingIdsRef.current.has(sessionId)) {
           await window.aiterm.sshDisconnect(sessionId).catch(() => {});
@@ -492,6 +506,10 @@ export default function App() {
         );
         transitionSessionToStopped(sessionId, finalMsg);
         toast(`${host.name || host.host} 连接失败：${finalMsg}`, 'error');
+      } finally {
+        if (sessionGenRef.current.get(sessionId) === myGen) {
+          restartingIdsRef.current.delete(sessionId);
+        }
       }
     },
     [bumpSessionGen, connectBackendForHost, applyConnectedToSession, getEffectiveAutoReconnectSec, transitionSessionToStopped, toast]
@@ -648,9 +666,15 @@ export default function App() {
     async (sessionId: string) => {
       const cur = sessionsRef.current.find((s) => s.id === sessionId);
       const wasReconnecting = cur?.status === 'reconnecting';
+      restartingIdsRef.current.delete(sessionId);
       bumpSessionGen(sessionId);
       try {
         await window.aiterm.sshCancelConnect(sessionId);
+      } catch {
+        // ignore
+      }
+      try {
+        await window.aiterm.sshDisconnect(sessionId);
       } catch {
         // ignore
       }
@@ -683,7 +707,14 @@ export default function App() {
   const handleRestartSession = useCallback(
     (sessionId: string) => {
       const cur = sessionsRef.current.find((s) => s.id === sessionId);
-      if (!cur || cur.status === 'connecting' || cur.status === 'reconnecting') return;
+      if (
+        !cur ||
+        cur.status === 'connecting' ||
+        cur.status === 'reconnecting' ||
+        restartingIdsRef.current.has(sessionId)
+      ) {
+        return;
+      }
       const host = sessionHostMapRef.current.get(sessionId);
       if (!host) {
         editingSessionIdRef.current = sessionId;
@@ -693,6 +724,7 @@ export default function App() {
         setSshModalOpen(true);
         return;
       }
+      restartingIdsRef.current.add(sessionId);
       void runSingleConnect(sessionId, host, 'restart');
     },
     [runSingleConnect]
@@ -711,6 +743,7 @@ export default function App() {
 
   const handleCloseSession = async (id: string) => {
     manualClosingIdsRef.current.add(id);
+    restartingIdsRef.current.delete(id);
     bumpSessionGen(id);
     try {
       await window.aiterm.sshCancelConnect(id);
