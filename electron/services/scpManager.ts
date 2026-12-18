@@ -470,6 +470,8 @@ export class ScpManager extends EventEmitter {
     const name = path.basename(localPath);
     const remotePath = posixJoin(remoteDir, name);
     const transferId = `scp-up-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
+    let lastPct = 0;
+    let lastEmitAt = 0;
 
     this.emit('transfer', {
       id: transferId,
@@ -491,16 +493,21 @@ export class ScpManager extends EventEmitter {
         () => fs.createReadStream(localPath),
         (sent, total) => {
           const pct = total > 0 ? Math.min(99, Math.round((sent / total) * 100)) : 100;
-          this.emit('transfer', {
-            id: transferId,
-            sessionId,
-            name,
-            dir: 'upload',
-            protocol: 'scp',
-            size: stat.size,
-            progress: pct,
-            status: '上传中'
-          });
+          const now = Date.now();
+          if (pct !== lastPct && (now - lastEmitAt >= 120 || lastEmitAt === 0)) {
+            lastPct = pct;
+            lastEmitAt = now;
+            this.emit('transfer', {
+              id: transferId,
+              sessionId,
+              name,
+              dir: 'upload',
+              protocol: 'scp',
+              size: stat.size,
+              progress: pct,
+              status: '上传中'
+            });
+          }
         }
       );
 
@@ -517,19 +524,33 @@ export class ScpManager extends EventEmitter {
       return { remotePath, size: stat.size };
     } catch (err: any) {
       if (/not found|command not found|code 127/i.test(String(err?.message || ''))) {
-        const buf = fs.readFileSync(localPath);
-        await this.catPushBuffer(client, remotePath, buf);
-        this.emit('transfer', {
-          id: transferId,
-          sessionId,
-          name,
-          dir: 'upload',
-          protocol: 'scp',
-          size: stat.size,
-          progress: 100,
-          status: '已完成'
-        });
-        return { remotePath, size: stat.size };
+        try {
+          const buf = fs.readFileSync(localPath);
+          await this.catPushBuffer(client, remotePath, buf);
+          this.emit('transfer', {
+            id: transferId,
+            sessionId,
+            name,
+            dir: 'upload',
+            protocol: 'scp',
+            size: stat.size,
+            progress: 100,
+            status: '已完成'
+          });
+          return { remotePath, size: stat.size };
+        } catch (catErr) {
+          this.emit('transfer', {
+            id: transferId,
+            sessionId,
+            name,
+            dir: 'upload',
+            protocol: 'scp',
+            size: stat.size,
+            progress: lastPct,
+            status: '失败'
+          });
+          throw catErr;
+        }
       }
       this.emit('transfer', {
         id: transferId,
@@ -538,7 +559,7 @@ export class ScpManager extends EventEmitter {
         dir: 'upload',
         protocol: 'scp',
         size: stat.size,
-        progress: 0,
+        progress: lastPct,
         status: '失败'
       });
       throw err;
@@ -553,6 +574,9 @@ export class ScpManager extends EventEmitter {
     const client = this.getClient(sessionId);
     const name = path.posix.basename(remotePath);
     const transferId = `scp-dl-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
+    let lastPct = 0;
+    let lastEmitAt = 0;
+    let lastSize = 0;
 
     this.emit('transfer', {
       id: transferId,
@@ -567,17 +591,23 @@ export class ScpManager extends EventEmitter {
 
     try {
       const buf = await this.scpFetchBuffer(client, remotePath, 0, (received, total) => {
+        lastSize = total || received;
         const pct = total > 0 ? Math.min(99, Math.round((received / total) * 100)) : 50;
-        this.emit('transfer', {
-          id: transferId,
-          sessionId,
-          name,
-          dir: 'download',
-          protocol: 'scp',
-          size: total || received,
-          progress: pct,
-          status: '下载中'
-        });
+        const now = Date.now();
+        if (pct !== lastPct && (now - lastEmitAt >= 120 || lastEmitAt === 0)) {
+          lastPct = pct;
+          lastEmitAt = now;
+          this.emit('transfer', {
+            id: transferId,
+            sessionId,
+            name,
+            dir: 'download',
+            protocol: 'scp',
+            size: lastSize,
+            progress: pct,
+            status: '下载中'
+          });
+        }
       });
       fs.writeFileSync(localPath, buf);
       this.emit('transfer', {
@@ -593,19 +623,33 @@ export class ScpManager extends EventEmitter {
       return { size: buf.length };
     } catch (err: any) {
       if (/not found|command not found|code 127/i.test(String(err?.message || ''))) {
-        const buf = await this.catFetchBuffer(client, remotePath, 0);
-        fs.writeFileSync(localPath, buf);
-        this.emit('transfer', {
-          id: transferId,
-          sessionId,
-          name,
-          dir: 'download',
-          protocol: 'scp',
-          size: buf.length,
-          progress: 100,
-          status: '已完成'
-        });
-        return { size: buf.length };
+        try {
+          const buf = await this.catFetchBuffer(client, remotePath, 0);
+          fs.writeFileSync(localPath, buf);
+          this.emit('transfer', {
+            id: transferId,
+            sessionId,
+            name,
+            dir: 'download',
+            protocol: 'scp',
+            size: buf.length,
+            progress: 100,
+            status: '已完成'
+          });
+          return { size: buf.length };
+        } catch (catErr) {
+          this.emit('transfer', {
+            id: transferId,
+            sessionId,
+            name,
+            dir: 'download',
+            protocol: 'scp',
+            size: lastSize,
+            progress: lastPct,
+            status: '失败'
+          });
+          throw catErr;
+        }
       }
       this.emit('transfer', {
         id: transferId,
@@ -613,8 +657,8 @@ export class ScpManager extends EventEmitter {
         name,
         dir: 'download',
         protocol: 'scp',
-        size: 0,
-        progress: 0,
+        size: lastSize,
+        progress: lastPct,
         status: '失败'
       });
       throw err;

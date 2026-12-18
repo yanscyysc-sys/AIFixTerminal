@@ -917,6 +917,8 @@ export class SshManager extends EventEmitter {
     const baseName = path.basename(localPath);
     const remotePath = posixJoin(remoteDir, baseName);
     const transferId = `up-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+    let lastPct = 0;
+    let lastEmitAt = 0;
 
     this.emit('transfer', {
       id: transferId,
@@ -928,39 +930,57 @@ export class SshManager extends EventEmitter {
       status: '上传中'
     });
 
-    await new Promise<void>((resolve, reject) => {
-      sftp.fastPut(
-        localPath,
-        remotePath,
-        {
-          step: (transferred: number, _chunk: number, total: number) => {
-            const pct = total > 0 ? Math.min(99, Math.round((transferred / total) * 100)) : 50;
-            this.emit('transfer', {
-              id: transferId,
-              sessionId,
-              name: baseName,
-              dir: 'upload',
-              size: total,
-              progress: pct,
-              status: '上传中'
-            });
-          }
-        },
-        (err) => (err ? reject(err) : resolve())
-      );
-    });
+    try {
+      await new Promise<void>((resolve, reject) => {
+        sftp.fastPut(
+          localPath,
+          remotePath,
+          {
+            step: (transferred: number, _chunk: number, total: number) => {
+              const pct = total > 0 ? Math.min(99, Math.round((transferred / total) * 100)) : 50;
+              const now = Date.now();
+              if (pct !== lastPct && (now - lastEmitAt >= 120 || lastEmitAt === 0)) {
+                lastPct = pct;
+                lastEmitAt = now;
+                this.emit('transfer', {
+                  id: transferId,
+                  sessionId,
+                  name: baseName,
+                  dir: 'upload',
+                  size: total || stat.size,
+                  progress: pct,
+                  status: '上传中'
+                });
+              }
+            }
+          },
+          (err) => (err ? reject(err) : resolve())
+        );
+      });
 
-    this.emit('transfer', {
-      id: transferId,
-      sessionId,
-      name: baseName,
-      dir: 'upload',
-      size: stat.size,
-      progress: 100,
-      status: '已完成'
-    });
+      this.emit('transfer', {
+        id: transferId,
+        sessionId,
+        name: baseName,
+        dir: 'upload',
+        size: stat.size,
+        progress: 100,
+        status: '已完成'
+      });
 
-    return { remotePath, size: stat.size };
+      return { remotePath, size: stat.size };
+    } catch (err) {
+      this.emit('transfer', {
+        id: transferId,
+        sessionId,
+        name: baseName,
+        dir: 'upload',
+        size: stat.size,
+        progress: lastPct,
+        status: '失败'
+      });
+      throw err;
+    }
   }
 
   async downloadFile(sessionId: string, remotePath: string, localPath: string): Promise<{ size: number }> {
@@ -968,6 +988,8 @@ export class SshManager extends EventEmitter {
     const baseName = path.posix.basename(remotePath);
     const transferId = `down-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
     let totalSize = 0;
+    let lastPct = 0;
+    let lastEmitAt = 0;
 
     this.emit('transfer', {
       id: transferId,
@@ -979,41 +1001,59 @@ export class SshManager extends EventEmitter {
       status: '下载中'
     });
 
-    await new Promise<void>((resolve, reject) => {
-      sftp.fastGet(
-        remotePath,
-        localPath,
-        {
-          step: (transferred: number, _chunk: number, total: number) => {
-            totalSize = total;
-            const pct = total > 0 ? Math.min(99, Math.round((transferred / total) * 100)) : 50;
-            this.emit('transfer', {
-              id: transferId,
-              sessionId,
-              name: baseName,
-              dir: 'download',
-              size: total,
-              progress: pct,
-              status: '下载中'
-            });
-          }
-        },
-        (err) => (err ? reject(err) : resolve())
-      );
-    });
+    try {
+      await new Promise<void>((resolve, reject) => {
+        sftp.fastGet(
+          remotePath,
+          localPath,
+          {
+            step: (transferred: number, _chunk: number, total: number) => {
+              totalSize = total;
+              const pct = total > 0 ? Math.min(99, Math.round((transferred / total) * 100)) : 50;
+              const now = Date.now();
+              if (pct !== lastPct && (now - lastEmitAt >= 120 || lastEmitAt === 0)) {
+                lastPct = pct;
+                lastEmitAt = now;
+                this.emit('transfer', {
+                  id: transferId,
+                  sessionId,
+                  name: baseName,
+                  dir: 'download',
+                  size: total,
+                  progress: pct,
+                  status: '下载中'
+                });
+              }
+            }
+          },
+          (err) => (err ? reject(err) : resolve())
+        );
+      });
 
-    const finalSize = fs.existsSync(localPath) ? fs.statSync(localPath).size : totalSize;
-    this.emit('transfer', {
-      id: transferId,
-      sessionId,
-      name: baseName,
-      dir: 'download',
-      size: finalSize,
-      progress: 100,
-      status: '已完成'
-    });
+      const finalSize = fs.existsSync(localPath) ? fs.statSync(localPath).size : totalSize;
+      this.emit('transfer', {
+        id: transferId,
+        sessionId,
+        name: baseName,
+        dir: 'download',
+        size: finalSize,
+        progress: 100,
+        status: '已完成'
+      });
 
-    return { size: finalSize };
+      return { size: finalSize };
+    } catch (err) {
+      this.emit('transfer', {
+        id: transferId,
+        sessionId,
+        name: baseName,
+        dir: 'download',
+        size: totalSize,
+        progress: lastPct,
+        status: '失败'
+      });
+      throw err;
+    }
   }
 
   // ==================== AGENTLESS TELEMETRY & PROCESS MANAGER ====================

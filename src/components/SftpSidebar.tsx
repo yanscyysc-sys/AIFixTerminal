@@ -25,6 +25,8 @@ interface Props {
   followCwd: boolean;
   favorites: string[];
   refreshSignal: number;
+  uploadRefresh?: { sessionId: string; dir: string; seq: number } | null;
+  onStartUpload: (sessionId: string, localPaths: string[], targetDir: string) => void;
   onToggleFollowCwd: () => void;
   onOpenFile: (path: string) => void;
   onCdInTerminal: (dirPath: string) => void;
@@ -70,6 +72,8 @@ export const SftpSidebar: React.FC<Props> = ({
   followCwd,
   favorites,
   refreshSignal,
+  uploadRefresh,
+  onStartUpload,
   onToggleFollowCwd,
   onOpenFile,
   onCdInTerminal,
@@ -89,13 +93,13 @@ export const SftpSidebar: React.FC<Props> = ({
   const [dragTargetDir, setDragTargetDir] = useState<string | null>(null);
   const [uploadConfirm, setUploadConfirm] = useState<UploadConfirmState | null>(null);
   const [uploadTargetInput, setUploadTargetInput] = useState('');
-  const [uploadingConfirm, setUploadingConfirm] = useState(false);
   const [ctxMenu, setCtxMenu] = useState<{ x: number; y: number; entry: SftpEntry } | null>(null);
   const [promptModal, setPromptModal] = useState<PromptState | null>(null);
   const [promptValue, setPromptValue] = useState('');
   const onDirEntriesLoadedRef = useRef(onDirEntriesLoaded);
   const onToastRef = useRef(onToast);
   const lastRefreshSignalRef = useRef(refreshSignal);
+  const lastUploadRefreshSeqRef = useRef(uploadRefresh?.seq || 0);
   const lastSessionIdRef = useRef<string | null>(null);
   const sessionIdRef = useRef(session?.id || null);
   const sessionConnectedRef = useRef(Boolean(session?.connected));
@@ -182,6 +186,22 @@ export const SftpSidebar: React.FC<Props> = ({
     }
   }, [refreshSignal, rootPath, loadDirectory, session?.connectionType]);
 
+  // Refresh the exact target directory (and rootPath if loaded) when a background upload completes
+  useEffect(() => {
+    if (!uploadRefresh || uploadRefresh.seq <= 0 || uploadRefresh.seq === lastUploadRefreshSeqRef.current) return;
+    lastUploadRefreshSeqRef.current = uploadRefresh.seq;
+    if (
+      session?.id === uploadRefresh.sessionId &&
+      sessionConnectedRef.current &&
+      session?.connectionType !== 'serial'
+    ) {
+      loadDirectory(uploadRefresh.dir);
+      if (uploadRefresh.dir !== rootPath && dirMapRef.current[rootPath]) {
+        loadDirectory(rootPath);
+      }
+    }
+  }, [uploadRefresh, session?.id, session?.connectionType, rootPath, loadDirectory]);
+
   const clearAutoExpandTimer = useCallback(() => {
     if (autoExpandTimerRef.current !== null) {
       window.clearTimeout(autoExpandTimerRef.current);
@@ -250,15 +270,7 @@ export const SftpSidebar: React.FC<Props> = ({
     if (!session?.connected) return;
     const files = await window.aiterm.pickUploadFiles();
     if (!files.length) return;
-    for (const localPath of files) {
-      try {
-        await window.aiterm.sftpUpload(session.id, localPath, targetDir);
-        onToast(`上传成功：${localPath.split(/[\\/]/).pop()}`, 'success');
-      } catch (err: any) {
-        onToast(`上传失败：${err?.message || err}`, 'error');
-      }
-    }
-    await loadDirectory(targetDir);
+    onStartUpload(session.id, files, targetDir);
   };
 
   const isFileDrag = (e: React.DragEvent): boolean => {
@@ -344,49 +356,34 @@ export const SftpSidebar: React.FC<Props> = ({
     });
   };
 
-  const handleConfirmUpload = useCallback(async () => {
-    if (!uploadConfirm || uploadingConfirm || !session?.connected) return;
+  const handleConfirmUpload = useCallback(() => {
+    if (!uploadConfirm || !session?.connected) return;
     const raw = uploadTargetInput.trim();
     if (!raw) return;
     const cleanTargetDir = raw.replace(/\/+$/, '') || '/';
-
-    setUploadingConfirm(true);
-    try {
-      for (const localPath of uploadConfirm.files) {
-        const fileName = localPath.split(/[\\/]/).pop() || localPath;
-        try {
-          await window.aiterm.sftpUpload(session.id, localPath, cleanTargetDir);
-          onToast(`上传成功：${fileName}`, 'success');
-        } catch (err: any) {
-          onToast(`上传失败 ${fileName}: ${err?.message || err}`, 'error');
-        }
-      }
-      await loadDirectory(cleanTargetDir);
-      if (cleanTargetDir !== rootPath && dirMapRef.current[rootPath]) {
-        await loadDirectory(rootPath);
-      }
-      setUploadConfirm(null);
-    } finally {
-      setUploadingConfirm(false);
-    }
-  }, [uploadConfirm, uploadingConfirm, session?.connected, session?.id, uploadTargetInput, onToast, loadDirectory, rootPath]);
+    const files = [...uploadConfirm.files];
+    const sid = session.id;
+    // Immediately close modal so foreground UI is NEVER blocked during upload!
+    setUploadConfirm(null);
+    onStartUpload(sid, files, cleanTargetDir);
+  }, [uploadConfirm, session?.connected, session?.id, uploadTargetInput, onStartUpload]);
 
   useEffect(() => {
     if (!uploadConfirm) return;
     const handleKeyDown = (e: KeyboardEvent) => {
-      if (e.key === 'Escape' && !uploadingConfirm) {
+      if (e.key === 'Escape') {
         e.preventDefault();
         setUploadConfirm(null);
       } else if ((e.ctrlKey || e.metaKey) && e.key === 'Enter') {
         e.preventDefault();
-        if (uploadTargetInput.trim() && !uploadingConfirm) {
+        if (uploadTargetInput.trim()) {
           handleConfirmUpload();
         }
       }
     };
     window.addEventListener('keydown', handleKeyDown);
     return () => window.removeEventListener('keydown', handleKeyDown);
-  }, [uploadConfirm, uploadingConfirm, uploadTargetInput, handleConfirmUpload]);
+  }, [uploadConfirm, uploadTargetInput, handleConfirmUpload]);
 
   const handleNewFile = (targetDir: string) => {
     if (!session?.connected) return;
@@ -1077,9 +1074,7 @@ export const SftpSidebar: React.FC<Props> = ({
       {/* Upload Confirmation Modal */}
       {uploadConfirm && (
         <div
-          onClick={() => {
-            if (!uploadingConfirm) setUploadConfirm(null);
-          }}
+          onClick={() => setUploadConfirm(null)}
           className="fixed inset-0 z-50 bg-black/70 backdrop-blur-[2px] flex items-center justify-center p-4"
         >
           <div
@@ -1098,10 +1093,9 @@ export const SftpSidebar: React.FC<Props> = ({
               </div>
               <button
                 type="button"
-                disabled={uploadingConfirm}
                 onClick={() => setUploadConfirm(null)}
                 title="关闭"
-                className="p-1 rounded-md text-[#7a808c] hover:text-[#eceef1] hover:bg-[#2a2d38] transition-colors disabled:opacity-40"
+                className="p-1 rounded-md text-[#7a808c] hover:text-[#eceef1] hover:bg-[#2a2d38] transition-colors"
               >
                 <X className="w-4 h-4" />
               </button>
@@ -1126,11 +1120,10 @@ export const SftpSidebar: React.FC<Props> = ({
                 <textarea
                   rows={3}
                   autoFocus
-                  disabled={uploadingConfirm}
                   value={uploadTargetInput}
                   onChange={(e) => setUploadTargetInput(e.target.value)}
                   placeholder="/path/to/remote/folder"
-                  className="w-full px-3 py-2 rounded-lg bg-[#1b1d23] border border-[#323642] focus:border-[#2ea043] focus:outline-none font-mono text-[12.5px] text-[#eceef1] placeholder:text-[#555a66] resize-none leading-relaxed transition-colors disabled:opacity-60"
+                  className="w-full px-3 py-2 rounded-lg bg-[#1b1d23] border border-[#323642] focus:border-[#2ea043] focus:outline-none font-mono text-[12.5px] text-[#eceef1] placeholder:text-[#555a66] resize-none leading-relaxed transition-colors"
                 />
               </div>
             </div>
@@ -1138,19 +1131,18 @@ export const SftpSidebar: React.FC<Props> = ({
             <div className="px-5 py-3 bg-[#191b22] border-t border-[#2c303c] flex items-center justify-end gap-2.5">
               <button
                 type="button"
-                disabled={uploadingConfirm}
                 onClick={() => setUploadConfirm(null)}
-                className="px-4 py-1.5 rounded-lg border border-[#323642] bg-[#232630] hover:bg-[#2b2f3b] text-[#d8dce3] hover:text-white transition-colors disabled:opacity-50"
+                className="px-4 py-1.5 rounded-lg border border-[#323642] bg-[#232630] hover:bg-[#2b2f3b] text-[#d8dce3] hover:text-white transition-colors"
               >
                 取消
               </button>
               <button
                 type="button"
-                disabled={!uploadTargetInput.trim() || uploadingConfirm}
+                disabled={!uploadTargetInput.trim()}
                 onClick={() => handleConfirmUpload()}
                 className="px-4 py-1.5 rounded-lg bg-[#2ea043] hover:bg-[#3fb950] text-white font-medium transition-colors disabled:opacity-50 disabled:cursor-not-allowed"
               >
-                {uploadingConfirm ? '上传中...' : '确定'}
+                确定
               </button>
             </div>
           </div>

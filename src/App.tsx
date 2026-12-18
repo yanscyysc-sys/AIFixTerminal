@@ -1,4 +1,5 @@
 import React, { useEffect, useState, useCallback, useRef } from 'react';
+import { Loader2 } from 'lucide-react';
 import {
   ActiveSession,
   AiConfig,
@@ -87,6 +88,7 @@ export default function App() {
   const [monitorVisible, setMonitorVisible] = useState(true);
   const [followCwd, setFollowCwd] = useState(true);
   const [sftpRefreshSignal, setSftpRefreshSignal] = useState(0);
+  const [sftpUploadRefresh, setSftpUploadRefresh] = useState<{ sessionId: string; dir: string; seq: number } | null>(null);
   const [currentDirEntries, setCurrentDirEntries] = useState<SftpEntry[]>([]);
 
   // Editor state
@@ -972,9 +974,46 @@ export default function App() {
     window.addEventListener('mouseup', onUp);
   };
 
+  const handleStartBackgroundUpload = useCallback(
+    (sessionId: string, localPaths: string[], targetDir: string) => {
+      if (!localPaths.length) return;
+      const cleanTargetDir = targetDir.trim().replace(/\/+$/, '') || '/';
+      if (localPaths.length === 1) {
+        const name = localPaths[0].split(/[\\/]/).pop() || localPaths[0];
+        toast(`已加入后台上传：${name} → ${cleanTargetDir}`, 'info');
+      } else {
+        toast(`已加入后台上传（${localPaths.length} 个文件）→ ${cleanTargetDir}`, 'info');
+      }
+
+      void (async () => {
+        let anySuccess = false;
+        for (const localPath of localPaths) {
+          const fileName = localPath.split(/[\\/]/).pop() || localPath;
+          try {
+            await window.aiterm.sftpUpload(sessionId, localPath, cleanTargetDir);
+            anySuccess = true;
+            toast(`上传成功：${fileName}`, 'success');
+          } catch (err: any) {
+            const msg = cleanConnectError(err, '未知错误');
+            toast(`上传失败 ${fileName}: ${msg}`, 'error');
+          }
+        }
+        if (anySuccess) {
+          setSftpUploadRefresh((prev) => ({
+            sessionId,
+            dir: cleanTargetDir,
+            seq: (prev?.seq || 0) + 1
+          }));
+        }
+      })();
+    },
+    [toast]
+  );
+
   const hostFavKey = activeSession ? `${activeSession.username}@${activeSession.host}:${activeSession.port}` : '';
   const currentFavorites = (hostFavKey && config.favorites[hostFavKey]) || [];
   const showEditor = editorVisible && activeSessionFiles.length > 0;
+  const activeTransfers = transfers.filter((t) => t.status === '上传中' || t.status === '下载中');
 
   return (
     <div className="flex flex-col h-full w-full bg-[#0c0d0f] text-[#eceef1] overflow-hidden">
@@ -1024,6 +1063,7 @@ export default function App() {
           activeRail={activeRail}
           sidebarVisible={sidebarVisible}
           transferCount={transfers.length}
+          activeTransferCount={activeTransfers.length}
           onSelectRail={(tab) => {
             if (activeRail === tab && sidebarVisible) setSidebarVisible(false);
             else {
@@ -1049,6 +1089,8 @@ export default function App() {
                 followCwd={followCwd}
                 favorites={currentFavorites}
                 refreshSignal={sftpRefreshSignal}
+                uploadRefresh={sftpUploadRefresh}
+                onStartUpload={handleStartBackgroundUpload}
                 onToggleFollowCwd={() => {
                   const next = !followCwd;
                   setFollowCwd(next);
@@ -1306,6 +1348,35 @@ export default function App() {
               {(telemetry.memTotalBytes / 1024 ** 3).toFixed(1)}G
             </span>
           )}
+          {activeTransfers.length > 0 && (() => {
+            const first = activeTransfers[0];
+            const pct = Math.max(0, Math.min(100, Math.round(first.progress || 0)));
+            const label =
+              activeTransfers.length > 1
+                ? `后台传输中 (${activeTransfers.length}): ${first.name} (${pct}%)`
+                : `${first.dir === 'upload' ? '后台上传中' : '后台下载中'}: ${first.name} (${pct}%)`;
+            return (
+              <button
+                type="button"
+                data-testid="statusbar-bg-transfer"
+                onClick={() => {
+                  setActiveRail('transfers');
+                  setSidebarVisible(true);
+                }}
+                title="点击打开文件传输队列查看详细进度"
+                className="flex items-center gap-1.5 px-2 py-0.5 rounded bg-[#3b82f6]/15 hover:bg-[#3b82f6]/25 border border-[#3b82f6]/35 text-[#93c5fd] hover:text-white transition-colors shrink-0 max-w-[340px]"
+              >
+                <Loader2 className="w-3 h-3 text-[#60a5fa] animate-spin shrink-0" />
+                <span className="truncate font-mono tabular-nums">{label}</span>
+                <span className="w-12 h-1.5 rounded-full bg-[#1e2433] overflow-hidden shrink-0">
+                  <span
+                    className="block h-full bg-[#3b82f6] transition-all duration-150"
+                    style={{ width: `${pct}%` }}
+                  />
+                </span>
+              </button>
+            );
+          })()}
         </div>
         <div className="flex items-center gap-3 shrink-0 font-mono">
           <span>{config.ai.model}</span>

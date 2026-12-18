@@ -264,6 +264,8 @@ export class FtpManager extends EventEmitter {
       const name = path.basename(localPath);
       const remotePath = posixJoin(remoteDir, name);
       const transferId = `ftp-up-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
+      let lastPct = 0;
+      let lastEmitAt = 0;
 
       this.emit('transfer', {
         id: transferId,
@@ -278,16 +280,21 @@ export class FtpManager extends EventEmitter {
 
       client.trackProgress((info) => {
         const pct = stat.size > 0 ? Math.min(99, Math.round((info.bytes / stat.size) * 100)) : 100;
-        this.emit('transfer', {
-          id: transferId,
-          sessionId,
-          name,
-          dir: 'upload',
-          protocol: 'ftp',
-          size: stat.size,
-          progress: pct,
-          status: '上传中'
-        });
+        const now = Date.now();
+        if (pct !== lastPct && (now - lastEmitAt >= 120 || lastEmitAt === 0)) {
+          lastPct = pct;
+          lastEmitAt = now;
+          this.emit('transfer', {
+            id: transferId,
+            sessionId,
+            name,
+            dir: 'upload',
+            protocol: 'ftp',
+            size: stat.size,
+            progress: pct,
+            status: '上传中'
+          });
+        }
       });
 
       try {
@@ -311,7 +318,7 @@ export class FtpManager extends EventEmitter {
           dir: 'upload',
           protocol: 'ftp',
           size: stat.size,
-          progress: 0,
+          progress: lastPct,
           status: '失败'
         });
         throw err;
@@ -335,6 +342,8 @@ export class FtpManager extends EventEmitter {
         totalSize = 0;
       }
       const transferId = `ftp-dl-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
+      let lastPct = 0;
+      let lastEmitAt = 0;
 
       this.emit('transfer', {
         id: transferId,
@@ -349,16 +358,21 @@ export class FtpManager extends EventEmitter {
 
       client.trackProgress((info) => {
         const pct = totalSize > 0 ? Math.min(99, Math.round((info.bytes / totalSize) * 100)) : 50;
-        this.emit('transfer', {
-          id: transferId,
-          sessionId,
-          name,
-          dir: 'download',
-          protocol: 'ftp',
-          size: totalSize || info.bytes,
-          progress: pct,
-          status: '下载中'
-        });
+        const now = Date.now();
+        if (pct !== lastPct && (now - lastEmitAt >= 120 || lastEmitAt === 0)) {
+          lastPct = pct;
+          lastEmitAt = now;
+          this.emit('transfer', {
+            id: transferId,
+            sessionId,
+            name,
+            dir: 'download',
+            protocol: 'ftp',
+            size: totalSize || info.bytes,
+            progress: pct,
+            status: '下载中'
+          });
+        }
       });
 
       try {
@@ -383,7 +397,7 @@ export class FtpManager extends EventEmitter {
           dir: 'download',
           protocol: 'ftp',
           size: totalSize,
-          progress: 0,
+          progress: lastPct,
           status: '失败'
         });
         throw err;
