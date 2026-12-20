@@ -1,6 +1,8 @@
 import { contextBridge, ipcRenderer, webUtils } from 'electron';
 
 const api = {
+  platform: process.platform,
+
   // Window controls
   windowMinimize: () => ipcRenderer.invoke('win:minimize'),
   windowMaximize: () => ipcRenderer.invoke('win:maximize'),

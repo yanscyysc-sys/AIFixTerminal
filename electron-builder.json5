@@ -42,5 +42,32 @@
     allowToChangeInstallationDirectory: true,
     createDesktopShortcut: true,
     createStartMenuShortcut: true
+  },
+  afterSign: "scripts/after-sign-mac.cjs",
+  mac: {
+    category: "public.app-category.developer-tools",
+    icon: "build/icon.icns",
+    identity: null,
+    hardenedRuntime: false,
+    gatekeeperAssess: false,
+    target: [
+      {
+        target: "dmg",
+        arch: ["arm64"]
+      },
+      {
+        target: "zip",
+        arch: ["arm64"]
+      }
+    ],
+    extraResources: [
+      {
+        from: "build/bin/serial-bridge-darwin",
+        to: "bin/serial-bridge-darwin"
+      }
+    ]
+  },
+  dmg: {
+    artifactName: "${productName}-${version}-arm64.${ext}"
   }
 }

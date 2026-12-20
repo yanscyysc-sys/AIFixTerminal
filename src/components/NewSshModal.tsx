@@ -75,9 +75,11 @@ export const NewSshModal: React.FC<Props> = ({
   const [ftpSecure, setFtpSecure] = useState(false);
 
   // Serial fields (Xshell-complete parameter set)
+  const isMac = window.aiterm?.platform === 'darwin';
+  const defaultSerialPort = isMac ? '' : 'COM1';
   const [detectedPorts, setDetectedPorts] = useState<SerialPortInfo[]>([]);
   const [loadingPorts, setLoadingPorts] = useState(false);
-  const [serialPort, setSerialPort] = useState('COM1');
+  const [serialPort, setSerialPort] = useState(defaultSerialPort);
   const [baudRate, setBaudRate] = useState('115200');
   const [dataBits, setDataBits] = useState<5 | 6 | 7 | 8>(8);
   const [stopBits, setStopBits] = useState<'1' | '1.5' | '2'>('1');
@@ -129,7 +131,7 @@ export const NewSshModal: React.FC<Props> = ({
         setFtpUsername(initialHost.ftpUsername || '');
         setFtpPassword(initialHost.ftpPassword || '');
         setFtpSecure(Boolean(initialHost.ftpSecure));
-        setSerialPort(initialHost.serialPort || 'COM1');
+        setSerialPort(initialHost.serialPort || defaultSerialPort);
         setBaudRate(String(initialHost.baudRate || 115200));
         setDataBits(initialHost.dataBits || 8);
         setStopBits(initialHost.stopBits || '1');
@@ -155,7 +157,7 @@ export const NewSshModal: React.FC<Props> = ({
         setFtpUsername('');
         setFtpPassword('');
         setFtpSecure(false);
-        setSerialPort('COM1');
+        setSerialPort(defaultSerialPort);
         setBaudRate('115200');
         setDataBits(8);
         setStopBits('1');
@@ -171,21 +173,22 @@ export const NewSshModal: React.FC<Props> = ({
 
   const buildHostItem = (): SavedHost => {
     if (connType === 'serial') {
-      const cleanCom = serialPort.trim().toUpperCase() || 'COM1';
+      const rawPort = serialPort.trim();
+      const cleanPort = isMac ? rawPort : rawPort.toUpperCase() || 'COM1';
       const parsedBaud = parseInt(baudRate, 10) || 115200;
       const parsedReconnect = parseInt(autoReconnectSec, 10);
       return {
         id: initialHost?.id || `serial-${Date.now()}`,
-        name: name.trim() || `${cleanCom} (${parsedBaud})`,
+        name: name.trim() || `${cleanPort} (${parsedBaud})`,
         connectionType: 'serial',
-        host: cleanCom,
+        host: cleanPort,
         port: parsedBaud,
         autoReconnectSec: Number.isFinite(parsedReconnect)
           ? Math.max(0, Math.min(300, parsedReconnect))
           : defaultAutoReconnectSec,
         username: `${dataBits}-${parity === 'none' ? 'N' : parity[0].toUpperCase()}-${stopBits}`,
         authType: 'password',
-        serialPort: cleanCom,
+        serialPort: cleanPort,
         baudRate: parsedBaud,
         dataBits,
         stopBits,
@@ -287,7 +290,9 @@ export const NewSshModal: React.FC<Props> = ({
             <h2 className="text-[13px] font-semibold text-[#eceef1]">
               {editOnly ? `编辑连接配置 · ${initialHost?.name || ''}` : initialHost ? `连接 · ${initialHost.name}` : '新建会话连接'}
             </h2>
-            <p className="text-[11px] text-[#7a808c] mt-0.5">支持 SSH 远程主机（SFTP/SCP/FTP）与本地 COM 串口调试</p>
+            <p className="text-[11px] text-[#7a808c] mt-0.5">
+              {isMac ? '支持 SSH 远程主机（SFTP/SCP/FTP）与本地串口调试 (/dev/cu.*)' : '支持 SSH 远程主机（SFTP/SCP/FTP）与本地 COM 串口调试'}
+            </p>
           </div>
           <button
             type="button"
@@ -333,7 +338,9 @@ export const NewSshModal: React.FC<Props> = ({
                 <Cpu className={`w-4 h-4 shrink-0 ${connType === 'serial' ? 'text-[#c084fc]' : 'text-[#636873]'}`} />
                 <div className="min-w-0">
                   <div className="font-medium text-xs">串口调试 (Serial)</div>
-                  <div className="text-[10px] text-[#7a808c] truncate">COM 端口 · 波特率调试</div>
+                  <div className="text-[10px] text-[#7a808c] truncate">
+                    {isMac ? '/dev/cu.* · 波特率调试' : 'COM 端口 · 波特率调试'}
+                  </div>
                 </div>
               </button>
             </div>
@@ -393,10 +400,12 @@ export const NewSshModal: React.FC<Props> = ({
                     onChange={(e) => {
                       if (e.target.value !== '__custom__') setSerialPort(e.target.value);
                     }}
-                    className="flex-1 px-3 py-2 rounded-lg bg-[#101114] border border-[#26282e] outline-none focus:border-[#c084fc] text-[#eceef1]"
+                    className="flex-1 min-w-0 px-3 py-2 rounded-lg bg-[#101114] border border-[#26282e] outline-none focus:border-[#c084fc] text-[#eceef1]"
                   >
                     {detectedPorts.length === 0 ? (
-                      <option value="__custom__">未检测到已连接 COM 口（可右侧手动输入）</option>
+                      <option value="__custom__">
+                        {isMac ? '未检测到已连接串口（可右侧手动输入 /dev/cu.*）' : '未检测到已连接 COM 口（可右侧手动输入）'}
+                      </option>
                     ) : (
                       <>
                         {detectedPorts.map((p) => (
@@ -411,9 +420,9 @@ export const NewSshModal: React.FC<Props> = ({
                   <input
                     type="text"
                     value={serialPort}
-                    onChange={(e) => setSerialPort(e.target.value.toUpperCase())}
-                    placeholder="COM1"
-                    className="w-24 px-2.5 py-2 rounded-lg bg-[#101114] border border-[#26282e] outline-none focus:border-[#c084fc] font-mono text-[#eceef1] text-center"
+                    onChange={(e) => setSerialPort(isMac ? e.target.value : e.target.value.toUpperCase())}
+                    placeholder={isMac ? '/dev/cu.usbserial' : 'COM1'}
+                    className={`${isMac ? 'w-44 text-left' : 'w-24 text-center'} px-2.5 py-2 rounded-lg bg-[#101114] border border-[#26282e] outline-none focus:border-[#c084fc] font-mono text-[#eceef1]`}
                   />
                 </div>
               </div>
