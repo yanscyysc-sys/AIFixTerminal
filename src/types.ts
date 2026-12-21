@@ -238,6 +238,7 @@ export interface AiInlineCard {
 declare global {
   interface Window {
     aiterm: {
+      platform: string;
       windowMinimize: () => Promise<void>;
       windowMaximize: () => Promise<void>;
       windowClose: () => Promise<void>;

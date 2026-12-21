@@ -197,10 +197,12 @@ export const TitleBar: React.FC<Props> = ({
     );
   };
 
+  const isMac = window.aiterm?.platform === 'darwin';
+
   return (
     <header className="h-[38px] shrink-0 bg-[#141518] border-b border-[#26282e] flex items-center justify-between px-2.5 gap-2 app-drag relative select-none">
       {/* Left: Brand (draggable!) + Interactive Controls/Tabs (no-drag only on buttons/tabs) */}
-      <div className="flex items-center gap-2 min-w-0 flex-1 h-full">
+      <div className={`flex items-center gap-2 min-w-0 flex-1 h-full ${isMac ? 'pl-[68px]' : ''}`}>
         <div className="flex items-center gap-2 pr-1 text-xs font-semibold shrink-0 text-[#eceef1] tracking-tight app-drag">
           <span className="w-[22px] h-[22px] rounded-md bg-[#3b82f6] text-white flex items-center justify-center font-mono text-[11px] font-bold">
             &gt;_
@@ -383,29 +385,31 @@ export const TitleBar: React.FC<Props> = ({
           <span className="hidden lg:inline">监控</span>
         </button>
 
-        <div className="flex items-center gap-0.5 ml-1 pl-2 border-l border-[#26282e] text-[#8e939e]">
-          <button
-            onClick={() => window.aiterm.windowMinimize()}
-            className="w-7 h-7 rounded-md hover:bg-[#22242a] hover:text-[#eceef1] flex items-center justify-center transition-colors"
-            title="最小化"
-          >
-            <Minus className="w-3.5 h-3.5" />
-          </button>
-          <button
-            onClick={() => window.aiterm.windowMaximize()}
-            className="w-7 h-7 rounded-md hover:bg-[#22242a] hover:text-[#eceef1] flex items-center justify-center transition-colors"
-            title="最大化/还原"
-          >
-            <Square className="w-3 h-3" />
-          </button>
-          <button
-            onClick={() => window.aiterm.windowClose()}
-            className="w-7 h-7 rounded-md hover:bg-[#ef4444] hover:text-white flex items-center justify-center transition-colors"
-            title="关闭"
-          >
-            <X className="w-3.5 h-3.5" />
-          </button>
-        </div>
+        {!isMac && (
+          <div className="flex items-center gap-0.5 ml-1 pl-2 border-l border-[#26282e] text-[#8e939e]">
+            <button
+              onClick={() => window.aiterm.windowMinimize()}
+              className="w-7 h-7 rounded-md hover:bg-[#22242a] hover:text-[#eceef1] flex items-center justify-center transition-colors"
+              title="最小化"
+            >
+              <Minus className="w-3.5 h-3.5" />
+            </button>
+            <button
+              onClick={() => window.aiterm.windowMaximize()}
+              className="w-7 h-7 rounded-md hover:bg-[#22242a] hover:text-[#eceef1] flex items-center justify-center transition-colors"
+              title="最大化/还原"
+            >
+              <Square className="w-3 h-3" />
+            </button>
+            <button
+              onClick={() => window.aiterm.windowClose()}
+              className="w-7 h-7 rounded-md hover:bg-[#ef4444] hover:text-white flex items-center justify-center transition-colors"
+              title="关闭"
+            >
+              <X className="w-3.5 h-3.5" />
+            </button>
+          </div>
+        )}
       </div>
 
       {/* All-Tabs Overflow Dropdown Menu */}

@@ -195,7 +195,7 @@ export default function App() {
   const connectBackendForHost = useCallback(async (sessionId: string, host: SavedHost, timeoutSec: number) => {
     const isSerial = host.connectionType === 'serial';
     if (isSerial) {
-      const com = host.serialPort || host.host || 'COM1';
+      const com = host.serialPort || host.host || (window.aiterm?.platform === 'darwin' ? '' : 'COM1');
       const baud = Number(host.baudRate) || Number(host.port) || 115200;
       const dataBits = host.dataBits || 8;
       const stopBits = host.stopBits || '1';
@@ -465,7 +465,7 @@ export default function App() {
               ? {
                   ...s,
                   name: host.name || s.name,
-                  host: isSerial ? (host.serialPort || host.host || 'COM1') : host.host,
+                  host: isSerial ? (host.serialPort || host.host || '') : host.host,
                   port: isSerial ? (Number(host.baudRate) || Number(host.port) || 115200) : (host.port || 22),
                   username: isSerial ? 'serial' : host.username,
                   status: 'reconnecting',
@@ -627,13 +627,13 @@ export default function App() {
       id: sessionId,
       name: host.name || (isSerial ? host.serialPort || host.host : `${host.username}@${host.host}`),
       connectionType: isSerial ? 'serial' : 'ssh',
-      host: isSerial ? (host.serialPort || host.host || 'COM1') : host.host,
+      host: isSerial ? (host.serialPort || host.host || '') : host.host,
       port: isSerial ? (Number(host.baudRate) || Number(host.port) || 115200) : (host.port || 22),
       username: isSerial ? 'serial' : host.username,
       cwd: isSerial ? '~' : defaultHome,
       osName: isSerial ? 'Serial' : 'Linux',
       osDetail: isSerial
-        ? `${host.serialPort || host.host || 'COM1'} @ ${host.baudRate || host.port || 115200} bps`
+        ? `${host.serialPort || host.host || ''} @ ${host.baudRate || host.port || 115200} bps`
         : 'Connecting...',
       timezone: isSerial ? 'LOCAL' : 'UTC',
       connected: false,
@@ -645,7 +645,7 @@ export default function App() {
       fileProtocol: isSerial ? 'sftp' : proto,
       serialConfig: isSerial
         ? {
-            serialPort: host.serialPort || host.host || 'COM1',
+            serialPort: host.serialPort || host.host || '',
             baudRate: Number(host.baudRate) || Number(host.port) || 115200,
             dataBits: host.dataBits || 8,
             stopBits: host.stopBits || '1',
