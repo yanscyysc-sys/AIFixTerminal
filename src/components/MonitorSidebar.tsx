@@ -48,8 +48,10 @@ export const MonitorSidebar: React.FC<Props> = ({
   onCopyIp
 }) => {
   const memTotal = telemetry?.memTotalBytes || 1;
-  const usedPct = telemetry ? (telemetry.memUsedBytes / memTotal) * 100 : 0;
-  const freePct = telemetry ? (telemetry.memFreeBytes / memTotal) * 100 : 0;
+  const usedPct = telemetry ? Math.min(100, Math.max(0, (telemetry.memUsedBytes / memTotal) * 100)) : 0;
+  const cachePct = telemetry
+    ? Math.min(100 - usedPct, Math.max(0, (telemetry.memCacheBytes / memTotal) * 100))
+    : 0;
   const totalDiskBytes = telemetry?.disks.reduce((a, d) => a + d.totalBytes, 0) || 0;
   const usedDiskBytes = telemetry?.disks.reduce((a, d) => a + (d.totalBytes - d.availBytes), 0) || 0;
   const maxNet = Math.max(1024 * 100, ...netDownHistory);
@@ -220,11 +222,12 @@ export const MonitorSidebar: React.FC<Props> = ({
 
             <div className="flex items-center gap-2.5">
               <svg viewBox="0 0 42 42" className="w-11 h-11 shrink-0 -rotate-90">
-                <circle cx="21" cy="21" r="15.5" fill="transparent" stroke="#353842" strokeWidth="5" />
+                <circle cx="21" cy="21" r="15.5" pathLength="100" fill="transparent" stroke="#353842" strokeWidth="5" />
                 <circle
                   cx="21"
                   cy="21"
                   r="15.5"
+                  pathLength="100"
                   fill="transparent"
                   stroke="#ef4444"
                   strokeWidth="5"
@@ -235,11 +238,12 @@ export const MonitorSidebar: React.FC<Props> = ({
                   cx="21"
                   cy="21"
                   r="15.5"
+                  pathLength="100"
                   fill="transparent"
                   stroke="#22c55e"
                   strokeWidth="5"
-                  strokeDasharray={`${freePct.toFixed(1)} ${(100 - freePct).toFixed(1)}`}
-                  strokeDashoffset={`-${(100 - freePct).toFixed(1)}`}
+                  strokeDasharray={`${cachePct.toFixed(1)} ${(100 - cachePct).toFixed(1)}`}
+                  strokeDashoffset={`-${usedPct.toFixed(1)}`}
                 />
               </svg>
               <div className="grid grid-cols-3 gap-1 flex-1 min-w-0">
@@ -253,7 +257,7 @@ export const MonitorSidebar: React.FC<Props> = ({
                 </div>
                 <div className="p-1.5 rounded bg-[#101114] border border-[#26282e]">
                   <div className="flex items-center gap-1 text-[10px] text-[#7a808c]">
-                    <span className="w-1.5 h-1.5 rounded-full bg-[#636873]" />缓存
+                    <span className="w-1.5 h-1.5 rounded-full bg-[#22c55e]" />缓存
                   </div>
                   <div className="font-mono text-[11px] font-medium text-[#eceef1] mt-0.5 truncate">
                     {telemetry ? fmtBytes(telemetry.memCacheBytes) : '--'}
@@ -261,7 +265,7 @@ export const MonitorSidebar: React.FC<Props> = ({
                 </div>
                 <div className="p-1.5 rounded bg-[#101114] border border-[#26282e]">
                   <div className="flex items-center gap-1 text-[10px] text-[#7a808c]">
-                    <span className="w-1.5 h-1.5 rounded-full bg-[#22c55e]" />空闲
+                    <span className="w-1.5 h-1.5 rounded-full bg-[#636873]" />空闲
                   </div>
                   <div className="font-mono text-[11px] font-medium text-[#eceef1] mt-0.5 truncate">
                     {telemetry ? fmtBytes(telemetry.memFreeBytes) : '--'}
