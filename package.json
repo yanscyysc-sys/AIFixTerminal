@@ -9,11 +9,12 @@
     "dev:vite": "vite",
     "build:electron": "tsc -p tsconfig.electron.json --noEmit && node scripts/build-electron.cjs",
     "build:serial:mac": "node scripts/build-serial-bridge-mac.cjs",
+    "build:pty:mac": "node scripts/build-pty-bridge-mac.cjs",
     "build:renderer": "vite build",
     "build": "npm run build:electron && npm run build:renderer",
     "start": "npm run build && electron .",
     "pack:win": "npm run build && electron-builder --win --x64",
-    "pack:mac": "npm run build:serial:mac && npm run build && electron-builder --mac --arm64"
+    "pack:mac": "npm run build:serial:mac && npm run build:pty:mac && npm run build && electron-builder --mac --arm64"
   },
   "dependencies": {
     "@xterm/addon-fit": "^0.10.0",

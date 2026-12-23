@@ -14,6 +14,7 @@ import {
 } from '../types';
 import { BUILTIN_COMMANDS } from '../data/builtinCommands';
 import { CommandToolFloat } from './CommandToolFloat';
+import { isQuickCommandShortcut } from './QuickCommandPicker';
 import { enhancePlainTerminalOutput } from '../utils/terminalColorizer';
 import {
   Clock,
@@ -37,6 +38,7 @@ export interface TerminalPaneHandle {
   clearBuffer: (sessionId?: string) => void;
   writeLocal: (sessionId: string, data: string) => void;
   getBufferText: (sessionId?: string) => string;
+  focus: () => void;
 }
 
 interface SuggestItem {
@@ -224,6 +226,109 @@ function isNaturalLanguage(input: string, triggerMode: 'auto' | 'prefix', remote
   return false;
 }
 
+function getClearLineSeq(session: ActiveSession | null | undefined): string {
+  if (
+    session?.connectionType === 'local' &&
+    (session.localConfig?.shellKind === 'powershell' || session.localConfig?.shellKind === 'cmd')
+  ) {
+    return '\x1b';
+  }
+  return '\x15';
+}
+
+function isWindowsShellSession(session: ActiveSession | null | undefined): boolean {
+  return (
+    session?.connectionType === 'local' &&
+    (session.localConfig?.shellKind === 'powershell' || session.localConfig?.shellKind === 'cmd')
+  );
+}
+
+/**
+ * Resolve a typed path token (POSIX `/`, `~/`, `./`, `../`, or Windows `C:\`, `C:/`, `.\`, `..\`)
+ * into `{ listDir, typedDir, namePrefix, sep }` for multi-level `sftpList` completion.
+ */
+function parsePathToken(
+  token: string,
+  cwd: string,
+  isWinLocal: boolean
+): { listDir: string; typedDir: string; namePrefix: string; sep: string } | null {
+  if (!token) return null;
+  const unquoted = token.replace(/^["']/, '');
+  if (!unquoted) return null;
+
+  const hasBackslash = unquoted.includes('\\');
+  const hasSlash = unquoted.includes('/');
+  const isDrive = /^[a-zA-Z]:/.test(unquoted);
+  const isTilde = unquoted === '~' || unquoted.startsWith('~/') || (isWinLocal && unquoted.startsWith('~\\'));
+  if (!hasSlash && !hasBackslash && !isDrive && !isTilde) return null;
+
+  const sep = isWinLocal && (hasBackslash || isDrive || !hasSlash) ? '\\' : '/';
+  const norm = unquoted.replace(/\\/g, '/');
+
+  // Split at last '/'
+  const lastSlash = norm.lastIndexOf('/');
+  let typedDir = '';
+  let namePrefix = '';
+  if (lastSlash === -1) {
+    // e.g. "C:" or "~"
+    if (/^[a-zA-Z]:$/.test(norm)) {
+      return {
+        listDir: `${norm.toUpperCase()}/`,
+        typedDir: `${norm}${sep}`,
+        namePrefix: '',
+        sep
+      };
+    }
+    return null;
+  } else {
+    typedDir = unquoted.slice(0, lastSlash + 1);
+    namePrefix = unquoted.slice(lastSlash + 1);
+  }
+
+  const dirPart = norm.slice(0, lastSlash + 1);
+  const baseCwd = (cwd || (isWinLocal ? 'C:/' : '/')).replace(/\\/g, '/').replace(/\/+$/, '') || (isWinLocal ? 'C:/' : '/');
+
+  let listDir = '';
+  if (/^[a-zA-Z]:\//.test(dirPart)) {
+    listDir = dirPart.replace(/^([a-zA-Z]):/, (_, d) => `${d.toUpperCase()}:`);
+    if (!/^[A-Z]:\/$/.test(listDir)) listDir = listDir.replace(/\/+$/, '');
+  } else if (dirPart.startsWith('/')) {
+    listDir = dirPart === '/' ? '/' : dirPart.replace(/\/+$/, '');
+  } else if (dirPart.startsWith('~/')) {
+    if (isWinLocal) {
+      // Only expand ~ on Windows if cwd looks like C:/Users/<name>/...
+      const hm = baseCwd.match(/^([a-zA-Z]:\/Users\/[^/]+)/i);
+      if (!hm) return null;
+      listDir = (hm[1] + dirPart.slice(1)).replace(/\/+$/, '');
+    } else {
+      const hm = baseCwd.match(/^(\/(?:Users|home)\/[^/]+|\/root)/);
+      if (!hm) return null;
+      listDir = (hm[1] + dirPart.slice(1)).replace(/\/+$/, '');
+    }
+  } else {
+    // Relative path: ./foo/, ../bar/, sub/dir/
+    const parts = (baseCwd + '/' + dirPart).split('/');
+    const stack: string[] = [];
+    for (const part of parts) {
+      if (!part || part === '.') continue;
+      if (part === '..') {
+        if (stack.length > 1 || (stack.length === 1 && !/^[a-zA-Z]:$/.test(stack[0]))) {
+          stack.pop();
+        }
+      } else {
+        stack.push(part);
+      }
+    }
+    if (isWinLocal && stack.length > 0 && /^[a-zA-Z]:$/.test(stack[0])) {
+      listDir = stack.length === 1 ? `${stack[0].toUpperCase()}/` : stack.join('/');
+    } else {
+      listDir = '/' + stack.join('/');
+    }
+  }
+
+  return { listDir, typedDir, namePrefix, sep };
+}
+
 /**
  * Reads the active shell prompt line directly from xterm.js buffer (including wrapped lines)
  * up to the current cursor column, preserving trailing spaces for path autocomplete.
@@ -257,12 +362,14 @@ function readActivePromptInput(term: Terminal): { prompt: string; input: string 
     return null;
   }
 
-  // Match common Linux/Unix prompts:
-  // 1) [root@host dir]#   or  (venv) user@host:/path$   or  root@host:~#
-  // 2) /home/root #
-  // 3) bare # / $ / > / % / ❯ / ➜
+  // 1) Windows PowerShell / CMD prompts: "PS C:\Users\me> ..." or "C:\Users\me>..."
+  const winM = raw.match(/^((?:PS\s+)?[a-zA-Z]:\\[^\r\n>]*>\s*)(.*)$/);
+  if (winM) return { prompt: winM[1], input: winM[2] };
+
+  // 2) Match common Linux/macOS/Unix prompts:
+  //    [root@host dir]#  |  (venv) user@host:/path$  |  user@MacBook dir %  |  /home/root #  |  bare # $ > % ❯ ➜
   const m = raw.match(
-    /^((?:\([^)]+\)\s*)?\[[^\]]+\]\s*[#$%>]\s+|(?:\([^)]+\)\s*)?[a-zA-Z0-9_.-]+@[^\s#$%>:]+(?::[^\s#$%>]*)?\s*[#$%>❯➜]\s+|(?:~|\/[^\s#$%>]*)\s*[#$%>]\s+|[#$%>❯➜]\s+)(.*)$/
+    /^((?:\([^)]+\)\s*)?\[[^\]]+\]\s*[#$%>]\s+|(?:\([^)]+\)\s*)?[a-zA-Z0-9_.-]+@[^\s#$%>:]+(?::[^\s#$%>]*|\s+[^\s#$%>]+)?\s*[#$%>❯➜]\s+|(?:~|\/[^\s#$%>]*)\s*[#$%>]\s+|➜\s+[^\s]+\s+|[#$%>❯➜]\s+)(.*)$/
   );
   if (!m) return null;
   return { prompt: m[1], input: m[2] };
@@ -486,6 +593,51 @@ export const TerminalPane = forwardRef<TerminalPaneHandle, Props>(({
     [focusActiveTerminal, onToast, sendRawCommand]
   );
 
+  // Multi-level path completion cache (for local & ssh sessions)
+  const pathCacheRef = useRef<Map<string, { ts: number; entries: SftpEntry[] }>>(new Map());
+  const [nestedPathState, setNestedPathState] = useState<{
+    sessionId: string;
+    listDir: string;
+    entries: SftpEntry[];
+  } | null>(null);
+
+  // Fetch nested directory entries when the user types a path containing '/', '\', '~/', or 'C:'
+  useEffect(() => {
+    if (!session || !session.connected || session.connectionType === 'serial') {
+      setNestedPathState(null);
+      return;
+    }
+    const trimmed = liveInput.trimStart();
+    const spaceIdx = trimmed.lastIndexOf(' ');
+    const token = spaceIdx >= 0 ? trimmed.slice(spaceIdx + 1) : trimmed;
+    const isWinLocal = isWindowsShellSession(session);
+    const parsed = parsePathToken(token, session.cwd, isWinLocal);
+    if (!parsed) {
+      if (nestedPathState) setNestedPathState(null);
+      return;
+    }
+    const cacheKey = `${session.id}|${parsed.listDir}`;
+    const cached = pathCacheRef.current.get(cacheKey);
+    if (cached && Date.now() - cached.ts < 3000) {
+      setNestedPathState({ sessionId: session.id, listDir: parsed.listDir, entries: cached.entries });
+      return;
+    }
+    let cancelled = false;
+    window.aiterm
+      .sftpList(session.id, parsed.listDir)
+      .then((entries) => {
+        if (cancelled) return;
+        pathCacheRef.current.set(cacheKey, { ts: Date.now(), entries });
+        setNestedPathState({ sessionId: session.id, listDir: parsed.listDir, entries });
+      })
+      .catch(() => {
+        if (!cancelled) setNestedPathState(null);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [liveInput, session?.id, session?.connected, session?.connectionType, session?.cwd, session?.localConfig?.shellKind]);
+
   // Compute 4-source Autocomplete from live xterm buffer input
   const suggestions = useMemo<SuggestItem[]>(() => {
     const trimmed = liveInput.trimStart();
@@ -493,21 +645,63 @@ export const TerminalPane = forwardRef<TerminalPaneHandle, Props>(({
     const q = trimmed.toLowerCase();
     const seen = new Set<string>();
     const pool: SuggestItem[] = [];
+    const isLocal = session?.connectionType === 'local';
+    const isWinLocal = isWindowsShellSession(session);
 
-    // 1. Remote file/dir completion after a space
+    // 1. File/dir completion (supports multi-level POSIX & Windows paths + current dir)
     const spaceIdx = trimmed.lastIndexOf(' ');
-    if (spaceIdx > 0 && currentDirEntries.length > 0) {
-      const cmdPrefix = trimmed.slice(0, spaceIdx + 1);
-      const argPart = trimmed.slice(spaceIdx + 1).toLowerCase();
-      currentDirEntries.forEach((entry) => {
-        if (!argPart || entry.name.toLowerCase().startsWith(argPart) || entry.name.toLowerCase().includes(argPart)) {
-          const full = `${cmdPrefix}${entry.name}${entry.type === 'dir' ? '/' : ''}`;
+    const activeToken = spaceIdx >= 0 ? trimmed.slice(spaceIdx + 1) : trimmed;
+    const parsedPath = parsePathToken(activeToken, session?.cwd || '', isWinLocal);
+    if (parsedPath && nestedPathState && nestedPathState.sessionId === session?.id && nestedPathState.listDir === parsedPath.listDir) {
+      const cmdPrefix = spaceIdx >= 0 ? trimmed.slice(0, spaceIdx + 1) : '';
+      const rawPrefix = isWinLocal ? parsedPath.namePrefix.toLowerCase() : parsedPath.namePrefix;
+      const quoteChar = activeToken.startsWith('"') ? '"' : activeToken.startsWith("'") ? "'" : '';
+      nestedPathState.entries.forEach((entry) => {
+        const cmpName = isWinLocal ? entry.name.toLowerCase() : entry.name;
+        if (!rawPrefix || cmpName.startsWith(rawPrefix) || cmpName.includes(rawPrefix)) {
+          const rawCandidate = `${parsedPath.typedDir}${entry.name}${entry.type === 'dir' ? parsedPath.sep : ''}`;
+          const needsQuote = !quoteChar && /\s/.test(rawCandidate);
+          const formatted = quoteChar
+            ? `${quoteChar}${rawCandidate}`
+            : needsQuote
+              ? isWinLocal
+                ? `"${rawCandidate}"`
+                : rawCandidate.replace(/ /g, '\\ ')
+              : rawCandidate;
+          const full = `${cmdPrefix}${formatted}`;
           if (!seen.has(full)) {
             seen.add(full);
             pool.push({
               cmd: full,
-              label: `${entry.name}${entry.type === 'dir' ? '/' : ''}`,
-              desc: `${entry.type === 'dir' ? '远程目录' : '远程文件'} · ${entry.perm} · ${entry.path}`,
+              label: `${entry.name}${entry.type === 'dir' ? parsedPath.sep : ''}`,
+              desc: `${entry.type === 'dir' ? (isLocal ? '本地目录' : '远程目录') : isLocal ? '本地文件' : '远程文件'} · ${entry.perm} · ${entry.path}`,
+              source: 'path'
+            });
+          }
+        }
+      });
+    } else if (spaceIdx > 0 && currentDirEntries.length > 0) {
+      const cmdPrefix = trimmed.slice(0, spaceIdx + 1);
+      const argPart = trimmed.slice(spaceIdx + 1).toLowerCase();
+      const sep = isWinLocal ? '\\' : '/';
+      currentDirEntries.forEach((entry) => {
+        const match = isWinLocal
+          ? !argPart || entry.name.toLowerCase().startsWith(argPart) || entry.name.toLowerCase().includes(argPart)
+          : !argPart || entry.name.toLowerCase().startsWith(argPart) || entry.name.toLowerCase().includes(argPart);
+        if (match) {
+          const needsQuote = /\s/.test(entry.name);
+          const formatted = needsQuote
+            ? isWinLocal
+              ? `"${entry.name}${entry.type === 'dir' ? sep : ''}"`
+              : `${entry.name.replace(/ /g, '\\ ')}${entry.type === 'dir' ? sep : ''}`
+            : `${entry.name}${entry.type === 'dir' ? sep : ''}`;
+          const full = `${cmdPrefix}${formatted}`;
+          if (!seen.has(full)) {
+            seen.add(full);
+            pool.push({
+              cmd: full,
+              label: `${entry.name}${entry.type === 'dir' ? sep : ''}`,
+              desc: `${entry.type === 'dir' ? (isLocal ? '本地目录' : '远程目录') : isLocal ? '本地文件' : '远程文件'} · ${entry.perm} · ${entry.path}`,
               source: 'path'
             });
           }
@@ -525,7 +719,7 @@ export const TerminalPane = forwardRef<TerminalPaneHandle, Props>(({
     (session?.remoteHistory || []).forEach((hCmd) => {
       if (!seen.has(hCmd)) {
         seen.add(hCmd);
-        pool.push({ cmd: hCmd, desc: '服务器历史命令', source: 'history' });
+        pool.push({ cmd: hCmd, desc: isLocal ? '本地 Shell 历史命令' : '服务器历史命令', source: 'history' });
       }
     });
 
@@ -545,11 +739,11 @@ export const TerminalPane = forwardRef<TerminalPaneHandle, Props>(({
       }
     });
 
-    // 5. Real Remote Server $PATH Binaries
+    // 5. Real Remote/Local $PATH Binaries
     (session?.remoteBins || []).forEach((bin) => {
       if (!seen.has(bin)) {
         seen.add(bin);
-        pool.push({ cmd: bin, desc: '远端系统可执行命令 ($PATH)', source: 'bin' });
+        pool.push({ cmd: bin, desc: isLocal ? '本机系统可执行命令 ($PATH)' : '远端系统可执行命令 ($PATH)', source: 'bin' });
       }
     });
 
@@ -571,9 +765,14 @@ export const TerminalPane = forwardRef<TerminalPaneHandle, Props>(({
     remoteBinsSet,
     cmdHistory,
     quickCommands,
+    session?.id,
+    session?.connectionType,
+    session?.cwd,
+    session?.localConfig?.shellKind,
     session?.remoteHistory,
     session?.remoteBins,
-    currentDirEntries
+    currentDirEntries,
+    nestedPathState
   ]);
 
   suggestionsRef.current = suggestions;
@@ -603,8 +802,8 @@ export const TerminalPane = forwardRef<TerminalPaneHandle, Props>(({
         const suffix = item.cmd.slice(trimmedCur.length);
         if (suffix) window.aiterm.sshWrite(s.id, suffix);
       } else {
-        // Clear line via Ctrl+U then write selected command cleanly
-        window.aiterm.sshWrite(s.id, '\x15' + item.cmd);
+        // Clear line via Ctrl+U (POSIX) or Escape (Windows PSReadLine/CMD) then write selected command cleanly
+        window.aiterm.sshWrite(s.id, getClearLineSeq(s) + item.cmd);
       }
       setSuggestOpen(false);
       focusActiveTerminal();
@@ -919,9 +1118,17 @@ export const TerminalPane = forwardRef<TerminalPaneHandle, Props>(({
       openSearch: openSearchBar,
       clearBuffer: handleClearTerminalBuffer,
       writeLocal: writeLocalToTerminal,
-      getBufferText: getTerminalBufferText
+      getBufferText: getTerminalBufferText,
+      focus: focusActiveTerminal
     }),
-    [handleSaveTerminalOutput, openSearchBar, handleClearTerminalBuffer, writeLocalToTerminal, getTerminalBufferText]
+    [
+      handleSaveTerminalOutput,
+      openSearchBar,
+      handleClearTerminalBuffer,
+      writeLocalToTerminal,
+      getTerminalBufferText,
+      focusActiveTerminal
+    ]
   );
 
   // Reset transient overlays when switching or closing active session
@@ -991,6 +1198,12 @@ export const TerminalPane = forwardRef<TerminalPaneHandle, Props>(({
       term.attachCustomKeyEventHandler((e: KeyboardEvent) => {
         // Never interfere during IME composition (Chinese Pinyin candidate window)
         if (e.isComposing || e.keyCode === 229) return true;
+
+        // Global quick command picker shortcut (handled by window capture listener in App.tsx)
+        // Return false here so xterm never sends stray Esc+Space / Space to the remote PTY.
+        if (isQuickCommandShortcut(e, window.aiterm?.platform || '')) {
+          return false;
+        }
 
         const isCtrl = (e.ctrlKey || e.metaKey) && !e.altKey;
         const lowerKey = (e.key || '').toLowerCase();
@@ -1177,8 +1390,8 @@ export const TerminalPane = forwardRef<TerminalPaneHandle, Props>(({
             e.preventDefault();
             e.stopPropagation();
             const anchor = host ? measureCursorAnchor(term, container, host) : null;
-            // Silently clear remote shell's line buffer via Ctrl+U so bash doesn't try to execute Chinese prose!
-            window.aiterm.sshWrite(sid, '\x15');
+            // Silently clear shell line buffer (Ctrl+U on POSIX, Escape on Windows PS/CMD) so prose isn't executed!
+            window.aiterm.sshWrite(sid, getClearLineSeq(sessionRef.current));
             triggerAiPlanRef.current(curText, anchor);
             return false;
           }
@@ -1227,8 +1440,8 @@ export const TerminalPane = forwardRef<TerminalPaneHandle, Props>(({
           const existingPrefix = parsed ? parsed.input : '';
           const anchor = host ? measureCursorAnchor(term, container, host) : null;
           if (existingPrefix) {
-            // Clear partial ASCII prefix on remote shell so it isn't duplicated
-            window.aiterm.sshWrite(sid, '\x15');
+            // Clear partial ASCII prefix on shell so it isn't duplicated
+            window.aiterm.sshWrite(sid, getClearLineSeq(sessionRef.current));
           }
           const screenRect = container.querySelector('.xterm-screen')?.getBoundingClientRect();
           const cellW = screenRect ? screenRect.width / Math.max(1, term.cols) : 8;
@@ -1607,11 +1820,15 @@ export const TerminalPane = forwardRef<TerminalPaneHandle, Props>(({
           const protoLabel =
             session.connectionType === 'serial'
               ? 'SERIAL'
-              : (session.fileProtocol || 'sftp').toUpperCase();
+              : session.connectionType === 'local'
+                ? 'LOCAL'
+                : (session.fileProtocol || 'sftp').toUpperCase();
           const targetLabel =
             session.connectionType === 'serial'
               ? `${session.serialConfig?.serialPort || session.host} @ ${session.serialConfig?.baudRate || session.port} bps`
-              : `${session.username}@${session.host}:${session.port}`;
+              : session.connectionType === 'local'
+                ? `${session.localConfig?.shell || '默认 Shell'} · ${session.localConfig?.cwd || session.cwd || '~'}`
+                : `${session.username}@${session.host}:${session.port}`;
           return (
             <div
               data-testid="tab-connecting-card"

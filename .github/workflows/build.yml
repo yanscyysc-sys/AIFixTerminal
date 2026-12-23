@@ -1,0 +1,119 @@
+name: Build Desktop Installers
+
+on:
+  workflow_dispatch:
+    inputs:
+      platform:
+        description: "选择要构建的平台"
+        required: true
+        default: "windows"
+        type: choice
+        options:
+          - windows
+          - macos
+          - both
+  push:
+    tags:
+      - "v*"
+  pull_request:
+    branches:
+      - main
+
+permissions:
+  contents: write
+
+jobs:
+  build-windows:
+    name: Build Windows (x64)
+    if: github.event_name != 'workflow_dispatch' || inputs.platform == 'windows' || inputs.platform == 'both'
+    runs-on: windows-latest
+    env:
+      CSC_IDENTITY_AUTO_DISCOVERY: "false"
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+
+      - name: Install dependencies
+        run: npm install --no-audit --no-fund
+
+      - name: Type-check (renderer & electron)
+        run: |
+          npx tsc --noEmit
+          npx tsc -p tsconfig.electron.json --noEmit
+
+      - name: Build and package Windows x64
+        run: npm run build && npx electron-builder --win --x64 --publish never
+
+      - name: Upload Windows artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: AITerminal-windows-x64
+          if-no-files-found: error
+          path: |
+            release/*-x64-Setup.exe
+            release/*-x64-Portable.exe
+          retention-days: 14
+
+  build-macos:
+    name: Build macOS (arm64)
+    if: github.event_name == 'push' || inputs.platform == 'macos' || inputs.platform == 'both'
+    runs-on: macos-latest
+    env:
+      CSC_IDENTITY_AUTO_DISCOVERY: "false"
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+
+      - name: Install dependencies
+        run: npm install --no-audit --no-fund
+
+      - name: Type-check (renderer & electron)
+        run: |
+          npx tsc --noEmit
+          npx tsc -p tsconfig.electron.json --noEmit
+
+      - name: Build native bridges, app & package macOS arm64
+        run: npm run build:serial:mac && npm run build:pty:mac && npm run build && npx electron-builder --mac --arm64 --publish never
+
+      - name: Verify ad-hoc signature
+        run: codesign --verify --deep --strict --verbose=1 release/mac-arm64/AITerminal.app
+
+      - name: Upload macOS artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: AITerminal-macos-arm64
+          if-no-files-found: error
+          path: |
+            release/*-arm64.dmg
+            release/*-arm64-mac.zip
+          retention-days: 14
+
+  release:
+    name: Publish GitHub Release
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [build-windows, build-macos]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download all artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+
+      - name: Create or update Release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            artifacts/**/*.exe
+            artifacts/**/*.dmg
+            artifacts/**/*.zip
+          generate_release_notes: true

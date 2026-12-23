@@ -1,6 +1,7 @@
 import React from 'react';
 import { QuickCommand } from '../types';
 import { Play, Plus } from 'lucide-react';
+import { getQuickCommandShortcutLabel } from './QuickCommandPicker';
 
 interface Props {
   commands: QuickCommand[];
@@ -10,10 +11,22 @@ interface Props {
 }
 
 export const SnippetsPanel: React.FC<Props> = ({ commands, onRunCommand, onFillCommand, onOpenCmdTool }) => {
+  const platform = window.aiterm?.platform || '';
+  const compactHint = getQuickCommandShortcutLabel(platform, true);
+  const fullHint = getQuickCommandShortcutLabel(platform, false);
+
   return (
     <div className="flex-1 flex flex-col min-h-0 bg-[#141518]">
-      <div className="h-[34px] px-3 border-b border-[#26282e] flex items-center justify-between shrink-0">
-        <span className="text-xs font-semibold text-[#eceef1] tracking-tight">快捷命令库</span>
+      <div className="h-[34px] px-3 border-b border-[#26282e] flex items-center justify-between gap-2 shrink-0">
+        <div className="flex items-center gap-1.5 min-w-0">
+          <span className="text-xs font-semibold text-[#eceef1] tracking-tight truncate">快捷命令库</span>
+          <kbd
+            title={`快速打开：${fullHint}`}
+            className="px-1 py-0 rounded bg-[#1b1c20] border border-[#2e313a] text-[9px] font-mono text-[#7a808c] shrink-0"
+          >
+            {compactHint}
+          </kbd>
+        </div>
         <button onClick={onOpenCmdTool} className="text-xs text-[#60a5fa] hover:underline flex items-center gap-0.5">
           <Plus className="w-3.5 h-3.5" />
           <span>录入</span>

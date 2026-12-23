@@ -1,6 +1,6 @@
 import React from 'react';
 import { ActiveSession, TelemetrySnapshot } from '../types';
-import { Activity, Copy, Cpu, Globe, HardDrive, List, MemoryStick, Monitor, Network, X } from 'lucide-react';
+import { Activity, Copy, Cpu, Globe, HardDrive, List, MemoryStick, Monitor, Network, Terminal, X } from 'lucide-react';
 
 interface Props {
   session: ActiveSession | null;
@@ -48,8 +48,10 @@ export const MonitorSidebar: React.FC<Props> = ({
   onCopyIp
 }) => {
   const memTotal = telemetry?.memTotalBytes || 1;
-  const usedPct = telemetry ? (telemetry.memUsedBytes / memTotal) * 100 : 0;
-  const freePct = telemetry ? (telemetry.memFreeBytes / memTotal) * 100 : 0;
+  const usedPct = telemetry ? Math.min(100, Math.max(0, (telemetry.memUsedBytes / memTotal) * 100)) : 0;
+  const cachePct = telemetry
+    ? Math.min(100 - usedPct, Math.max(0, (telemetry.memCacheBytes / memTotal) * 100))
+    : 0;
   const totalDiskBytes = telemetry?.disks.reduce((a, d) => a + d.totalBytes, 0) || 0;
   const usedDiskBytes = telemetry?.disks.reduce((a, d) => a + (d.totalBytes - d.availBytes), 0) || 0;
   const maxNet = Math.max(1024 * 100, ...netDownHistory);
@@ -115,6 +117,30 @@ export const MonitorSidebar: React.FC<Props> = ({
         </div>
       ) : (
         <div className="flex-1 overflow-y-auto p-2 space-y-2 text-xs tabular-nums">
+          {session.connectionType === 'local' && (
+            <div className="rounded-lg bg-[#18191d] border border-[#26282e] p-2.5 space-y-1.5">
+              <div className="flex items-center justify-between gap-1.5">
+                <div className="flex items-center gap-1.5 font-medium text-[#eceef1] shrink-0">
+                  <Terminal className="w-3.5 h-3.5 text-[#86efac]" />
+                  <span>本机终端</span>
+                </div>
+                <span className="px-1.5 py-0.5 rounded bg-[#22c55e]/15 text-[#4ade80] text-[10px] font-medium">LOCAL</span>
+              </div>
+              <div className="flex justify-between gap-2 text-[11px] font-mono">
+                <span className="font-sans text-[#7a808c] shrink-0">Shell</span>
+                <span className="text-[#eceef1] truncate" title={session.localConfig?.shell || ''}>
+                  {(session.localConfig?.shell || '').split(/[\\/]/).pop() || '默认'}
+                  {session.localConfig?.shellKind ? ` (${session.localConfig.shellKind})` : ''}
+                </span>
+              </div>
+              <div className="flex justify-between gap-2 text-[11px] font-mono">
+                <span className="font-sans text-[#7a808c] shrink-0">目录</span>
+                <span className="text-[#d4d7de] truncate" title={session.cwd}>
+                  {session.cwd}
+                </span>
+              </div>
+            </div>
+          )}
           {/* Card 1: 系统 */}
           <div className="rounded-lg bg-[#18191d] border border-[#26282e] p-2.5 space-y-2">
             <div className="flex items-center justify-between gap-1.5">
@@ -123,10 +149,11 @@ export const MonitorSidebar: React.FC<Props> = ({
                 <span>系统</span>
               </div>
               <div className="flex items-center gap-1 px-2 py-0.5 rounded bg-[#101114] border border-[#26282e] font-mono text-[11px] text-[#d4d7de] min-w-0">
-                <span className="truncate">{session.host}</span>
+                <span className="truncate">{session.connectionType === 'local' ? '本机' : session.host}</span>
                 <button
                   onClick={() => onCopyIp(session.host)}
                   title="复制 IP"
+                  style={session.connectionType === 'local' ? { display: 'none' } : undefined}
                   className="text-[#7a808c] hover:text-[#eceef1] ml-1 shrink-0"
                 >
                   <Copy className="w-3 h-3" />
@@ -220,11 +247,12 @@ export const MonitorSidebar: React.FC<Props> = ({
 
             <div className="flex items-center gap-2.5">
               <svg viewBox="0 0 42 42" className="w-11 h-11 shrink-0 -rotate-90">
-                <circle cx="21" cy="21" r="15.5" fill="transparent" stroke="#353842" strokeWidth="5" />
+                <circle cx="21" cy="21" r="15.5" pathLength="100" fill="transparent" stroke="#353842" strokeWidth="5" />
                 <circle
                   cx="21"
                   cy="21"
                   r="15.5"
+                  pathLength="100"
                   fill="transparent"
                   stroke="#ef4444"
                   strokeWidth="5"
@@ -235,11 +263,12 @@ export const MonitorSidebar: React.FC<Props> = ({
                   cx="21"
                   cy="21"
                   r="15.5"
+                  pathLength="100"
                   fill="transparent"
                   stroke="#22c55e"
                   strokeWidth="5"
-                  strokeDasharray={`${freePct.toFixed(1)} ${(100 - freePct).toFixed(1)}`}
-                  strokeDashoffset={`-${(100 - freePct).toFixed(1)}`}
+                  strokeDasharray={`${cachePct.toFixed(1)} ${(100 - cachePct).toFixed(1)}`}
+                  strokeDashoffset={`-${usedPct.toFixed(1)}`}
                 />
               </svg>
               <div className="grid grid-cols-3 gap-1 flex-1 min-w-0">
@@ -253,7 +282,7 @@ export const MonitorSidebar: React.FC<Props> = ({
                 </div>
                 <div className="p-1.5 rounded bg-[#101114] border border-[#26282e]">
                   <div className="flex items-center gap-1 text-[10px] text-[#7a808c]">
-                    <span className="w-1.5 h-1.5 rounded-full bg-[#636873]" />缓存
+                    <span className="w-1.5 h-1.5 rounded-full bg-[#22c55e]" />缓存
                   </div>
                   <div className="font-mono text-[11px] font-medium text-[#eceef1] mt-0.5 truncate">
                     {telemetry ? fmtBytes(telemetry.memCacheBytes) : '--'}
@@ -261,7 +290,7 @@ export const MonitorSidebar: React.FC<Props> = ({
                 </div>
                 <div className="p-1.5 rounded bg-[#101114] border border-[#26282e]">
                   <div className="flex items-center gap-1 text-[10px] text-[#7a808c]">
-                    <span className="w-1.5 h-1.5 rounded-full bg-[#22c55e]" />空闲
+                    <span className="w-1.5 h-1.5 rounded-full bg-[#636873]" />空闲
                   </div>
                   <div className="font-mono text-[11px] font-medium text-[#eceef1] mt-0.5 truncate">
                     {telemetry ? fmtBytes(telemetry.memFreeBytes) : '--'}

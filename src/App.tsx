@@ -21,6 +21,7 @@ import { SftpSidebar } from './components/SftpSidebar';
 import { HostsPanel } from './components/HostsPanel';
 import { TransfersPanel } from './components/TransfersPanel';
 import { SnippetsPanel } from './components/SnippetsPanel';
+import { QuickCommandPicker, isQuickCommandShortcut } from './components/QuickCommandPicker';
 import { MonacoEditorPane } from './components/MonacoEditorPane';
 import { TerminalPane, TerminalPaneHandle } from './components/TerminalPane';
 import { MonitorSidebar } from './components/MonitorSidebar';
@@ -61,6 +62,19 @@ function buildStoppedPrompt(reason?: string): string {
     `    - Press \x1b[35mR\x1b[0m to restart session\r\n` +
     `    - Press \x1b[35mS\x1b[0m to save terminal output to file\r\n`
   );
+}
+
+// Build the shell command that changes the terminal's directory, per session/shell kind.
+function buildCdCommand(session: ActiveSession, dir: string): string {
+  const kind = session.connectionType === 'local' ? session.localConfig?.shellKind || 'posix' : 'posix';
+  if (kind === 'powershell') {
+    return `Set-Location -LiteralPath '${dir.replace(/'/g, "''")}'\r`;
+  }
+  if (kind === 'cmd') {
+    const winDir = dir.replace(/\//g, '\\').replace(/"/g, '');
+    return `cd /d "${winDir}"\r`;
+  }
+  return `cd '${dir.replace(/'/g, `'\\''`)}'\r`;
 }
 
 export default function App() {
@@ -133,6 +147,7 @@ export default function App() {
   activeSessionIdRef.current = activeSessionId;
   const [cmdToolOpen, setCmdToolOpen] = useState(false);
   const [cmdToolTab, setCmdToolTab] = useState<'input' | 'saved'>('input');
+  const [quickPickerOpen, setQuickPickerOpen] = useState(false);
   const [externalFill, setExternalFill] = useState<{ text: string; seq: number } | null>(null);
   const [toasts, setToasts] = useState<ToastItem[]>([]);
 
@@ -144,10 +159,36 @@ export default function App() {
     }, 3000);
   }, []);
 
+  // Global shortcut to open Quick Command Picker:
+  // Windows/Linux: Alt + Space | macOS: Cmd + Shift + P
+  useEffect(() => {
+    const platform = window.aiterm?.platform || '';
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (!isQuickCommandShortcut(e, platform)) return;
+      if (e.repeat) {
+        e.preventDefault();
+        e.stopPropagation();
+        return;
+      }
+      if (apiModalOpen || connManagerOpen || sshModalOpen || procModalOpen) return;
+      e.preventDefault();
+      e.stopPropagation();
+      setQuickPickerOpen((open) => {
+        if (open) {
+          requestAnimationFrame(() => terminalRef.current?.focus());
+        }
+        return !open;
+      });
+    };
+    window.addEventListener('keydown', onKeyDown, true);
+    return () => window.removeEventListener('keydown', onKeyDown, true);
+  }, [apiModalOpen, connManagerOpen, sshModalOpen, procModalOpen]);
+
   const activeSession = sessions.find((s) => s.id === activeSessionId) || null;
   const activeSessionFiles = openFiles.filter((f) => f.sessionId === activeSessionId);
 
   const getEffectiveAutoReconnectSec = useCallback((host?: SavedHost | null): number => {
+    if (host?.connectionType === 'local') return 0; // local shells never auto-reconnect
     if (host && typeof host.autoReconnectSec === 'number' && Number.isFinite(host.autoReconnectSec)) {
       return Math.max(0, Math.min(300, Math.round(host.autoReconnectSec)));
     }
@@ -193,6 +234,22 @@ export default function App() {
   }, []);
 
   const connectBackendForHost = useCallback(async (sessionId: string, host: SavedHost, timeoutSec: number) => {
+    if (host.connectionType === 'local') {
+      const prevCfg = sessionsRef.current.find((s) => s.id === sessionId)?.localConfig;
+      const res = await window.aiterm.localConnect({
+        sessionId,
+        name: host.name,
+        shell: host.localShell || prevCfg?.shell || '',
+        cwd: host.localCwd || '',
+        cols: 120,
+        rows: 30
+      });
+      return {
+        isLocal: true as const,
+        isSerial: false as const,
+        localRes: res
+      };
+    }
     const isSerial = host.connectionType === 'serial';
     if (isSerial) {
       const com = host.serialPort || host.host || (window.aiterm?.platform === 'darwin' ? '' : 'COM1');
@@ -212,6 +269,7 @@ export default function App() {
         flowControl
       });
       return {
+        isLocal: false as const,
         isSerial: true as const,
         serialRes: res,
         serialConfig: {
@@ -245,6 +303,7 @@ export default function App() {
       ftpSecure: host.ftpSecure
     });
     return {
+      isLocal: false as const,
       isSerial: false as const,
       proto,
       sshRes: res
@@ -258,6 +317,55 @@ export default function App() {
       result: Awaited<ReturnType<typeof connectBackendForHost>>,
       isReconnect: boolean
     ) => {
+      if (result.isLocal) {
+        const { localRes } = result;
+        const shellName = (localRes.shell || '').split(/[\\/]/).pop() || 'shell';
+        setSessions((prev) =>
+          prev.map((s) =>
+            s.id === sessionId
+              ? {
+                  ...s,
+                  name: host.name || s.name || '本机终端',
+                  connectionType: 'local',
+                  host: 'localhost',
+                  port: 0,
+                  username: '',
+                  cwd: localRes.cwd,
+                  osName: localRes.osName,
+                  osDetail: localRes.osDetail,
+                  timezone: localRes.timezone,
+                  connected: true,
+                  status: 'connected',
+                  utf8Pty: localRes.utf8Pty !== false,
+                  fileProtocol: 'local',
+                  fileProtocolWarning: undefined,
+                  localConfig: {
+                    shell: localRes.shell,
+                    cwd: host.localCwd || localRes.cwd,
+                    shellKind: localRes.shellKind
+                  },
+                  remoteBins: localRes.remoteBins,
+                  remoteHistory: localRes.remoteHistory,
+                  reconnectTimeoutSec: 0,
+                  connectStartedAt: undefined,
+                  reconnectStartedAt: undefined,
+                  reconnectDeadlineAt: undefined,
+                  reconnectAttempt: undefined,
+                  statusMessage: undefined
+                }
+              : s
+          )
+        );
+        if (!isReconnect && activeSessionIdRef.current === sessionId) {
+          setActiveRail('files');
+          setSidebarVisible(true);
+        }
+        if (isReconnect) {
+          setSftpRefreshSignal((n) => n + 1);
+          toast(`本机终端已重新启动：${shellName}`, 'success');
+        }
+        return;
+      }
       if (result.isSerial) {
         const { serialRes, serialConfig } = result;
         setSessions((prev) =>
@@ -454,7 +562,8 @@ export default function App() {
     async (sessionId: string, host: SavedHost, mode: 'initial' | 'restart') => {
       const myGen = bumpSessionGen(sessionId);
       const isSerial = host.connectionType === 'serial';
-      const timeoutSec = isSerial ? 15 : Math.max(5, Math.min(300, Number(host.connectTimeoutSec) || 60));
+      const isLocal = host.connectionType === 'local';
+      const timeoutSec = isSerial || isLocal ? 15 : Math.max(5, Math.min(300, Number(host.connectTimeoutSec) || 60));
 
       if (mode === 'restart') {
         const now = Date.now();
@@ -465,9 +574,9 @@ export default function App() {
               ? {
                   ...s,
                   name: host.name || s.name,
-                  host: isSerial ? (host.serialPort || host.host || '') : host.host,
-                  port: isSerial ? (Number(host.baudRate) || Number(host.port) || 115200) : (host.port || 22),
-                  username: isSerial ? 'serial' : host.username,
+                  host: isLocal ? 'localhost' : isSerial ? (host.serialPort || host.host || '') : host.host,
+                  port: isLocal ? 0 : isSerial ? (Number(host.baudRate) || Number(host.port) || 115200) : (host.port || 22),
+                  username: isLocal ? '' : isSerial ? 'serial' : host.username,
                   status: 'reconnecting',
                   connected: false,
                   connectTimeoutSec: timeoutSec,
@@ -504,7 +613,11 @@ export default function App() {
         if (rawMsg.includes('USER_CANCELLED')) return;
         const finalMsg = cleanConnectError(
           err,
-          isSerial ? '打开串口失败，请检查端口号或是否被占用' : 'SSH 连接失败，请检查地址、端口及凭据'
+          isLocal
+            ? '启动本机终端失败，请检查 Shell 路径与工作目录'
+            : isSerial
+              ? '打开串口失败，请检查端口号或是否被占用'
+              : 'SSH 连接失败，请检查地址、端口及凭据'
         );
         transitionSessionToStopped(sessionId, finalMsg);
         toast(`${host.name || host.host} 连接失败：${finalMsg}`, 'error');
@@ -568,6 +681,7 @@ export default function App() {
   // Telemetry polling every 2.5s when monitor visible & SSH connected (skip for serial sessions)
   useEffect(() => {
     if (!activeSession || !activeSession.connected || activeSession.connectionType === 'serial' || !monitorVisible) {
+      // (local sessions DO poll telemetry; only serial is skipped)
       if (!activeSession || activeSession.connectionType === 'serial') setTelemetry(null);
       return;
     }
@@ -618,31 +732,37 @@ export default function App() {
 
     const sessionId = `sess-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
     const isSerial = host.connectionType === 'serial';
-    const timeoutSec = isSerial ? 15 : Math.max(5, Math.min(300, Number(host.connectTimeoutSec) || 60));
+    const isLocal = host.connectionType === 'local';
+    const timeoutSec = isSerial || isLocal ? 15 : Math.max(5, Math.min(300, Number(host.connectTimeoutSec) || 60));
     const reconnectSec = getEffectiveAutoReconnectSec(host);
     const proto = host.fileProtocol === 'ftp' ? 'ftp' : host.fileProtocol === 'scp' ? 'scp' : 'sftp';
     const defaultHome = host.defaultPath || (host.username === 'root' ? '/root' : `/home/${host.username || 'user'}`);
 
     const pendingSession: ActiveSession = {
       id: sessionId,
-      name: host.name || (isSerial ? host.serialPort || host.host : `${host.username}@${host.host}`),
-      connectionType: isSerial ? 'serial' : 'ssh',
-      host: isSerial ? (host.serialPort || host.host || '') : host.host,
-      port: isSerial ? (Number(host.baudRate) || Number(host.port) || 115200) : (host.port || 22),
-      username: isSerial ? 'serial' : host.username,
-      cwd: isSerial ? '~' : defaultHome,
-      osName: isSerial ? 'Serial' : 'Linux',
+      name: host.name || (isLocal ? '本机终端' : isSerial ? host.serialPort || host.host : `${host.username}@${host.host}`),
+      connectionType: isLocal ? 'local' : isSerial ? 'serial' : 'ssh',
+      host: isLocal ? 'localhost' : isSerial ? (host.serialPort || host.host || '') : host.host,
+      port: isLocal ? 0 : isSerial ? (Number(host.baudRate) || Number(host.port) || 115200) : (host.port || 22),
+      username: isLocal ? '' : isSerial ? 'serial' : host.username,
+      cwd: isLocal ? host.localCwd || '~' : isSerial ? '~' : defaultHome,
+      osName: isLocal ? 'Local' : isSerial ? 'Serial' : 'Linux',
       osDetail: isSerial
         ? `${host.serialPort || host.host || ''} @ ${host.baudRate || host.port || 115200} bps`
-        : 'Connecting...',
-      timezone: isSerial ? 'LOCAL' : 'UTC',
+        : isLocal
+          ? 'Local'
+          : 'Connecting...',
+      timezone: isSerial || isLocal ? 'LOCAL' : 'UTC',
       connected: false,
       status: 'connecting',
       connectStartedAt: Date.now(),
       connectTimeoutSec: timeoutSec,
       reconnectTimeoutSec: reconnectSec,
       utf8Pty: !isSerial,
-      fileProtocol: isSerial ? 'sftp' : proto,
+      fileProtocol: isLocal ? 'local' : isSerial ? 'sftp' : proto,
+      localConfig: isLocal
+        ? { shell: host.localShell || '', cwd: host.localCwd || '' }
+        : undefined,
       serialConfig: isSerial
         ? {
             serialPort: host.serialPort || host.host || '',
@@ -662,6 +782,26 @@ export default function App() {
     setActiveSessionId(sessionId);
 
     void runSingleConnect(sessionId, host, 'initial');
+  };
+
+  // Open a default local terminal in one click (transient host, not persisted)
+  const handleOpenLocalTerminal = () => {
+    const base = '本机终端';
+    const names = new Set(sessionsRef.current.map((s) => s.name));
+    let name = base;
+    for (let i = 2; names.has(name); i++) name = `${base} (${i})`;
+    const host: SavedHost = {
+      id: `local-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+      name,
+      connectionType: 'local',
+      host: 'localhost',
+      port: 0,
+      username: '',
+      authType: 'password',
+      localShell: '',
+      localCwd: ''
+    };
+    void handleConnectSsh(host, false);
   };
 
   const handleStopConnect = useCallback(
@@ -738,7 +878,9 @@ export default function App() {
     setSshModalHost(host);
     setSshModalEditOnly(false);
     setSshModalDefaultFolder(host?.folderId || null);
-    setSshModalDefaultConnType(host?.connectionType === 'serial' ? 'serial' : 'ssh');
+    setSshModalDefaultConnType(
+      host?.connectionType === 'serial' ? 'serial' : host?.connectionType === 'local' ? 'local' : 'ssh'
+    );
     setSshError(null);
     setSshModalOpen(true);
   }, []);
@@ -813,6 +955,7 @@ export default function App() {
     // Serial or already-credentialed SSH connects immediately; otherwise open modal to enter password
     if (
       h.connectionType === 'serial' ||
+      h.connectionType === 'local' ||
       (h.authType === 'password' && h.password) ||
       (h.authType === 'privateKey' && h.privateKeyPath)
     ) {
@@ -1010,7 +1153,11 @@ export default function App() {
     [toast]
   );
 
-  const hostFavKey = activeSession ? `${activeSession.username}@${activeSession.host}:${activeSession.port}` : '';
+  const hostFavKey = activeSession
+    ? activeSession.connectionType === 'local'
+      ? 'local'
+      : `${activeSession.username}@${activeSession.host}:${activeSession.port}`
+    : '';
   const currentFavorites = (hostFavKey && config.favorites[hostFavKey]) || [];
   const showEditor = editorVisible && activeSessionFiles.length > 0;
   const activeTransfers = transfers.filter((t) => t.status === '上传中' || t.status === '下载中');
@@ -1046,6 +1193,7 @@ export default function App() {
           setSshError(null);
           setSshModalOpen(true);
         }}
+        onOpenLocalTerminal={handleOpenLocalTerminal}
         onToggleTriggerMode={async () => {
           const nextMode = config.ai.triggerMode === 'auto' ? 'prefix' : 'auto';
           const saved = await window.aiterm.saveAiConfig({ triggerMode: nextMode });
@@ -1103,7 +1251,7 @@ export default function App() {
                 onOpenFile={(p) => handleOpenRemoteFile(p)}
                 onCdInTerminal={(dir) => {
                   if (activeSession) {
-                    window.aiterm.sshWrite(activeSession.id, `cd '${dir.replace(/'/g, `'\\''`)}'\r`);
+                    window.aiterm.sshWrite(activeSession.id, buildCdCommand(activeSession, dir));
                     toast(`终端已切换到 ${dir}`, 'success');
                   }
                 }}
@@ -1260,7 +1408,9 @@ export default function App() {
                 setEditorMaximized(false);
               }}
               onOpenNewSsh={() => {
-                setSshModalHost(config.hosts.find((h) => !h.deleted && h.connectionType !== 'serial') || null);
+                setSshModalHost(
+                  config.hosts.find((h) => !h.deleted && (!h.connectionType || h.connectionType === 'ssh')) || null
+                );
                 setSshModalEditOnly(false);
                 setSshModalDefaultFolder(null);
                 setSshModalDefaultConnType('ssh');
@@ -1283,7 +1433,7 @@ export default function App() {
               onRestartSession={handleRestartSession}
               onCloseSession={handleCloseSession}
               onEditSessionConfig={handleEditSessionConfig}
-              hasOpenModal={apiModalOpen || connManagerOpen || sshModalOpen || procModalOpen}
+              hasOpenModal={apiModalOpen || connManagerOpen || sshModalOpen || procModalOpen || quickPickerOpen}
               onToast={toast}
               externalFillText={externalFill}
             />
@@ -1324,16 +1474,26 @@ export default function App() {
                 }`}
               />
               <span className="font-mono">
-                {activeSession.connectionType === 'serial'
-                  ? `${activeSession.host} · ${activeSession.port} bps`
-                  : `${activeSession.username}@${activeSession.host}:${activeSession.port}`}
+                {activeSession.connectionType === 'local'
+                  ? `${(activeSession.localConfig?.shell || '').split(/[\\/]/).pop() || 'shell'} · ${activeSession.cwd}`
+                  : activeSession.connectionType === 'serial'
+                    ? `${activeSession.host} · ${activeSession.port} bps`
+                    : `${activeSession.username}@${activeSession.host}:${activeSession.port}`}
               </span>
               <span
                 className={`px-1 rounded bg-[#1b1c20] text-[10px] font-mono ${
-                  activeSession.connectionType === 'serial' ? 'text-[#d8b4fe]' : 'text-[#7a808c]'
+                  activeSession.connectionType === 'serial'
+                    ? 'text-[#d8b4fe]'
+                    : activeSession.connectionType === 'local'
+                      ? 'text-[#86efac]'
+                      : 'text-[#7a808c]'
                 }`}
               >
-                {activeSession.connectionType === 'serial' ? 'SERIAL' : activeSession.fileProtocol.toUpperCase()}
+                {activeSession.connectionType === 'serial'
+                  ? 'SERIAL'
+                  : activeSession.connectionType === 'local'
+                    ? 'LOCAL'
+                    : activeSession.fileProtocol.toUpperCase()}
               </span>
               {activeSession.status === 'connecting' && <span className="text-[#60a5fa]">连接中...</span>}
               {activeSession.status === 'reconnecting' && <span className="text-[#fbbf24]">自动重连中...</span>}
@@ -1466,6 +1626,34 @@ export default function App() {
         sessionId={activeSession?.connected ? activeSession.id : null}
         onClose={() => setProcModalOpen(false)}
         onToast={toast}
+      />
+
+      <QuickCommandPicker
+        open={quickPickerOpen}
+        commands={config.quickCommands}
+        onClose={() => {
+          setQuickPickerOpen(false);
+          requestAnimationFrame(() => terminalRef.current?.focus());
+        }}
+        onRunCommand={async (qc: QuickCommand) => {
+          if (!activeSession?.connected) {
+            toast('请先连接 SSH 服务器', 'warning');
+            return;
+          }
+          window.aiterm.sshWrite(activeSession.id, qc.cmd + '\r');
+          const updated = await window.aiterm.addCommandHistory(qc.cmd, qc.desc ? `${qc.name}：${qc.desc}` : qc.name);
+          setConfig((prev) => ({ ...prev, cmdHistory: updated }));
+          toast(`已执行：${qc.name}`, 'success');
+          setTimeout(() => setSftpRefreshSignal((n) => n + 1), 650);
+          requestAnimationFrame(() => terminalRef.current?.focus());
+        }}
+        onFillCommand={(cmd) => {
+          setExternalFill({ text: cmd, seq: Date.now() });
+        }}
+        onOpenManage={() => {
+          setCmdToolTab('saved');
+          setCmdToolOpen(true);
+        }}
       />
 
       {/* 5. Toasts */}

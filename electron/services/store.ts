@@ -31,7 +31,7 @@ export interface HostFolder {
 export interface SavedHost {
   id: string;
   name: string;
-  connectionType?: 'ssh' | 'serial';
+  connectionType?: 'ssh' | 'serial' | 'local';
   host: string;
   port: number;
   connectTimeoutSec?: number;
@@ -42,7 +42,7 @@ export interface SavedHost {
   privateKeyPath?: string;
   passphrase?: string;
   defaultPath?: string;
-  fileProtocol?: 'sftp' | 'scp' | 'ftp';
+  fileProtocol?: 'sftp' | 'scp' | 'ftp' | 'local';
   ftpPort?: number;
   ftpSameAsSsh?: boolean;
   ftpUsername?: string;
@@ -54,6 +54,8 @@ export interface SavedHost {
   stopBits?: '1' | '1.5' | '2';
   parity?: 'none' | 'odd' | 'even' | 'mark' | 'space';
   flowControl?: 'none' | 'rtscts' | 'xonxoff' | 'both';
+  localShell?: string;
+  localCwd?: string;
   folderId?: string | null;
   deleted?: boolean;
 }

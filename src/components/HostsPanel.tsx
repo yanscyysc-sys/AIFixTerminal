@@ -66,10 +66,18 @@ export const HostsPanel: React.FC<Props> = ({
                   <div className="flex items-center gap-1 shrink-0">
                     <span
                       className={`px-1.5 py-0.5 rounded bg-[#101114] text-[10px] font-mono ${
-                        h.connectionType === 'serial' ? 'text-[#d8b4fe]' : 'text-[#7a808c]'
+                        h.connectionType === 'serial'
+                          ? 'text-[#d8b4fe]'
+                          : h.connectionType === 'local'
+                            ? 'text-[#86efac]'
+                            : 'text-[#7a808c]'
                       }`}
                     >
-                      {h.connectionType === 'serial' ? 'SERIAL' : (h.fileProtocol || 'sftp').toUpperCase()}
+                      {h.connectionType === 'serial'
+                        ? 'SERIAL'
+                        : h.connectionType === 'local'
+                          ? 'LOCAL'
+                          : (h.fileProtocol || 'sftp').toUpperCase()}
                     </span>
                     <span className="p-1 rounded bg-[#3b82f6]/15 text-[#60a5fa]" title="连接">
                       <Play className="w-3 h-3" />
@@ -88,7 +96,15 @@ export const HostsPanel: React.FC<Props> = ({
                 </div>
                 <div className="flex items-center justify-between gap-2 font-mono text-[11px] text-[#7a808c]">
                   <span className="truncate">
-                    {h.username}@{h.host}:{h.port}
+                    {h.connectionType === 'local'
+                      ? `${
+                          h.localShell
+                            ? h.localShell.split(/[\\/]/).filter(Boolean).pop() || '默认 Shell'
+                            : '默认 Shell'
+                        } · ${h.localCwd || '~'}`
+                      : h.connectionType === 'serial'
+                        ? `${h.serialPort || h.host} @ ${h.baudRate || h.port}`
+                        : `${h.username}@${h.host}:${h.port}`}
                   </span>
                   {groupName && (
                     <span className="font-sans text-[10px] px-1.5 py-0.5 rounded bg-[#101114] text-[#dcb054] shrink-0">

@@ -9,8 +9,34 @@ export interface AiConfig {
   contextLines: number;
 }
 
-export type ConnectionType = 'ssh' | 'serial';
-export type FileProtocol = 'sftp' | 'scp' | 'ftp';
+export type ConnectionType = 'ssh' | 'serial' | 'local';
+export type FileProtocol = 'sftp' | 'scp' | 'ftp' | 'local';
+export type LocalShellKind = 'posix' | 'powershell' | 'cmd';
+
+export interface LocalShellInfo {
+  /** Stable id, e.g. 'zsh', 'bash', 'pwsh', 'powershell', 'cmd', 'gitbash', 'wsl' */
+  id: string;
+  name: string;
+  /** Absolute executable path */
+  path: string;
+  kind: LocalShellKind;
+  isDefault?: boolean;
+}
+
+export interface LocalConnectResult {
+  sessionId: string;
+  /** Initial cwd. Always forward-slash form, e.g. '/Users/me' or 'C:/Users/me' */
+  cwd: string;
+  osName: string;
+  osDetail: string;
+  timezone: string;
+  utf8Pty: boolean;
+  fileProtocol: 'local';
+  shell: string;
+  shellKind: LocalShellKind;
+  remoteBins: string[];
+  remoteHistory: string[];
+}
 export type SessionStatus = 'connecting' | 'connected' | 'reconnecting' | 'stopped';
 
 export interface SerialPortInfo {
@@ -51,6 +77,8 @@ export interface SavedHost {
   stopBits?: '1' | '1.5' | '2';
   parity?: 'none' | 'odd' | 'even' | 'mark' | 'space';
   flowControl?: 'none' | 'rtscts' | 'xonxoff' | 'both';
+  localShell?: string;
+  localCwd?: string;
   folderId?: string | null;
   deleted?: boolean;
 }
@@ -211,6 +239,11 @@ export interface ActiveSession {
     parity: string;
     flowControl: string;
   };
+  localConfig?: {
+    shell: string;
+    cwd: string;
+    shellKind?: LocalShellKind;
+  };
   remoteBins: string[];
   remoteHistory: string[];
 }
@@ -262,6 +295,17 @@ declare global {
       saveJsonFile: (defaultName: string, content: string) => Promise<{ saved: boolean; filePath?: string }>;
       pickJsonFile: () => Promise<string>;
       pickBackgroundImage: () => Promise<string>;
+      pickFolder: (title?: string) => Promise<string>;
+      localListShells: () => Promise<LocalShellInfo[]>;
+      localHomeDir: () => Promise<string>;
+      localConnect: (opts: {
+        sessionId: string;
+        name?: string;
+        shell?: string;
+        cwd?: string;
+        cols?: number;
+        rows?: number;
+      }) => Promise<LocalConnectResult>;
       traceroute: (host: string) => Promise<string>;
       sshConnect: (opts: any) => Promise<{
         sessionId: string;
