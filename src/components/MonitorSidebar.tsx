@@ -1,6 +1,6 @@
 import React from 'react';
 import { ActiveSession, TelemetrySnapshot } from '../types';
-import { Activity, Copy, Cpu, Globe, HardDrive, List, MemoryStick, Monitor, Network, X } from 'lucide-react';
+import { Activity, Copy, Cpu, Globe, HardDrive, List, MemoryStick, Monitor, Network, Terminal, X } from 'lucide-react';
 
 interface Props {
   session: ActiveSession | null;
@@ -117,6 +117,30 @@ export const MonitorSidebar: React.FC<Props> = ({
         </div>
       ) : (
         <div className="flex-1 overflow-y-auto p-2 space-y-2 text-xs tabular-nums">
+          {session.connectionType === 'local' && (
+            <div className="rounded-lg bg-[#18191d] border border-[#26282e] p-2.5 space-y-1.5">
+              <div className="flex items-center justify-between gap-1.5">
+                <div className="flex items-center gap-1.5 font-medium text-[#eceef1] shrink-0">
+                  <Terminal className="w-3.5 h-3.5 text-[#86efac]" />
+                  <span>本机终端</span>
+                </div>
+                <span className="px-1.5 py-0.5 rounded bg-[#22c55e]/15 text-[#4ade80] text-[10px] font-medium">LOCAL</span>
+              </div>
+              <div className="flex justify-between gap-2 text-[11px] font-mono">
+                <span className="font-sans text-[#7a808c] shrink-0">Shell</span>
+                <span className="text-[#eceef1] truncate" title={session.localConfig?.shell || ''}>
+                  {(session.localConfig?.shell || '').split(/[\\/]/).pop() || '默认'}
+                  {session.localConfig?.shellKind ? ` (${session.localConfig.shellKind})` : ''}
+                </span>
+              </div>
+              <div className="flex justify-between gap-2 text-[11px] font-mono">
+                <span className="font-sans text-[#7a808c] shrink-0">目录</span>
+                <span className="text-[#d4d7de] truncate" title={session.cwd}>
+                  {session.cwd}
+                </span>
+              </div>
+            </div>
+          )}
           {/* Card 1: 系统 */}
           <div className="rounded-lg bg-[#18191d] border border-[#26282e] p-2.5 space-y-2">
             <div className="flex items-center justify-between gap-1.5">
@@ -125,10 +149,11 @@ export const MonitorSidebar: React.FC<Props> = ({
                 <span>系统</span>
               </div>
               <div className="flex items-center gap-1 px-2 py-0.5 rounded bg-[#101114] border border-[#26282e] font-mono text-[11px] text-[#d4d7de] min-w-0">
-                <span className="truncate">{session.host}</span>
+                <span className="truncate">{session.connectionType === 'local' ? '本机' : session.host}</span>
                 <button
                   onClick={() => onCopyIp(session.host)}
                   title="复制 IP"
+                  style={session.connectionType === 'local' ? { display: 'none' } : undefined}
                   className="text-[#7a808c] hover:text-[#eceef1] ml-1 shrink-0"
                 >
                   <Copy className="w-3 h-3" />

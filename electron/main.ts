@@ -8,10 +8,13 @@ import { sshManager, FileProtocol } from './services/sshManager';
 import { ftpManager } from './services/ftpManager';
 import { scpManager } from './services/scpManager';
 import { serialManager } from './services/serialManager';
+import { localTerminalManager } from './services/localTerminalManager';
+import { localFileManager } from './services/localFileManager';
 import { aiService } from './services/aiService';
 
-const sessionFileProtocol = new Map<string, FileProtocol>();
+const sessionFileProtocol = new Map<string, FileProtocol | 'local'>();
 const serialSessions = new Set<string>();
+const localSessions = new Set<string>();
 
 let mainWindow: BrowserWindow | null = null;
 
@@ -107,6 +110,7 @@ function createWindow(): void {
     sshManager.disconnectAll();
     ftpManager.disconnectAll();
     serialManager.disconnectAll();
+    localTerminalManager.disconnectAll();
     mainWindow = null;
   });
 }
@@ -229,6 +233,15 @@ function registerIpc(): void {
     });
   });
 
+  ipcMain.handle('dialog:pickFolder', async (_e, title?: string) => {
+    if (!mainWindow) return '';
+    const res = await dialog.showOpenDialog(mainWindow, {
+      title: title || '选择文件夹',
+      properties: ['openDirectory']
+    });
+    return res.canceled ? '' : res.filePaths[0] || '';
+  });
+
   ipcMain.handle('dialog:pickBackgroundImage', async () => {
     if (!mainWindow) return '';
     const res = await dialog.showOpenDialog(mainWindow, {
@@ -296,7 +309,24 @@ function registerIpc(): void {
     return res;
   });
 
+  // Local Terminal (macOS forkpty / Windows ConPTY)
+  ipcMain.handle('local:listShells', () => localTerminalManager.listAvailableShells());
+  ipcMain.handle('local:homeDir', () => localTerminalManager.getHomeDir());
+  ipcMain.handle('local:connect', async (_e, opts) => {
+    const res = await localTerminalManager.connect(opts);
+    localSessions.add(opts.sessionId);
+    sessionFileProtocol.set(opts.sessionId, 'local');
+    return res;
+  });
+
   ipcMain.handle('ssh:cancelConnect', (_e, sessionId: string) => {
+    if (localSessions.has(sessionId)) {
+      localSessions.delete(sessionId);
+      sessionFileProtocol.delete(sessionId);
+      localFileManager.clearSession(sessionId);
+      localTerminalManager.disconnect(sessionId);
+      return true;
+    }
     if (serialSessions.has(sessionId)) {
       serialSessions.delete(sessionId);
       serialManager.disconnect(sessionId);
@@ -305,6 +335,13 @@ function registerIpc(): void {
     return sshManager.cancelConnect(sessionId);
   });
   ipcMain.handle('ssh:disconnect', (_e, sessionId: string) => {
+    if (localSessions.has(sessionId)) {
+      localSessions.delete(sessionId);
+      sessionFileProtocol.delete(sessionId);
+      localFileManager.clearSession(sessionId);
+      localTerminalManager.disconnect(sessionId);
+      return;
+    }
     if (serialSessions.has(sessionId)) {
       serialSessions.delete(sessionId);
       serialManager.disconnect(sessionId);
@@ -317,7 +354,9 @@ function registerIpc(): void {
   });
   ipcMain.on('ssh:write', (_e, { sessionId, data }) => {
     try {
-      if (serialSessions.has(sessionId)) {
+      if (localSessions.has(sessionId)) {
+        localTerminalManager.write(sessionId, data);
+      } else if (serialSessions.has(sessionId)) {
         serialManager.write(sessionId, data);
       } else {
         sshManager.writeShell(sessionId, data);
@@ -327,14 +366,20 @@ function registerIpc(): void {
     }
   });
   ipcMain.on('ssh:resize', (_e, { sessionId, cols, rows }) => {
+    if (localSessions.has(sessionId)) {
+      localTerminalManager.resize(sessionId, cols, rows);
+      return;
+    }
     if (serialSessions.has(sessionId)) return;
     sshManager.resizeShell(sessionId, cols, rows);
   });
   ipcMain.handle('ssh:exec', (_e, { sessionId, command }) => sshManager.execCommand(sessionId, command));
 
-  // File operations (routed transparently to SFTP, SCP, or FTP per session)
+  // File operations (routed transparently to SFTP, SCP, FTP, or Local FS per session)
   const getFileBackend = (sessionId: string) => {
+    if (localSessions.has(sessionId)) return localFileManager;
     const proto = sessionFileProtocol.get(sessionId);
+    if (proto === 'local') return localFileManager;
     if (proto === 'ftp') return ftpManager;
     if (proto === 'scp') return scpManager;
     return sshManager;
@@ -368,20 +413,32 @@ function registerIpc(): void {
   );
 
   // Telemetry & Process Manager
-  ipcMain.handle('telemetry:get', (_e, { sessionId }) => sshManager.getTelemetry(sessionId));
-  ipcMain.handle('process:list', (_e, { sessionId }) => sshManager.listProcesses(sessionId));
-  ipcMain.handle('process:kill', (_e, { sessionId, pid, signal }) => sshManager.killProcess(sessionId, pid, signal));
+  ipcMain.handle('telemetry:get', (_e, { sessionId }) =>
+    localSessions.has(sessionId) ? localFileManager.getTelemetry(sessionId) : sshManager.getTelemetry(sessionId)
+  );
+  ipcMain.handle('process:list', (_e, { sessionId }) =>
+    localSessions.has(sessionId) ? localFileManager.listProcesses(sessionId) : sshManager.listProcesses(sessionId)
+  );
+  ipcMain.handle('process:kill', (_e, { sessionId, pid, signal }) =>
+    localSessions.has(sessionId)
+      ? localFileManager.killProcess(sessionId, pid, signal)
+      : sshManager.killProcess(sessionId, pid, signal)
+  );
 
   // AI
   ipcMain.handle('ai:test', (_e, cfg) => aiService.testConnection(cfg));
   ipcMain.handle('ai:plan', (_e, { sessionId, prompt }) => {
     const cfg = configStore.getAll().ai;
-    const ctx = serialSessions.has(sessionId) ? serialManager.getContext(sessionId) : sshManager.getContext(sessionId);
+    const ctx = localSessions.has(sessionId)
+      ? localTerminalManager.getContext(sessionId)
+      : serialSessions.has(sessionId)
+        ? serialManager.getContext(sessionId)
+        : sshManager.getContext(sessionId);
     return aiService.generateCommandPlan(sessionId, prompt, ctx, cfg);
   });
   ipcMain.handle('ai:reset', (_e, { sessionId }) => aiService.resetSession(sessionId));
 
-  // Forward SSH/Serial/SFTP/SCP/FTP push events to renderer
+  // Forward SSH/Serial/Local/SFTP/SCP/FTP push events to renderer
   sshManager.on('data', (payload) => mainWindow?.webContents.send('ssh:data', payload));
   sshManager.on('cwd', (payload) => mainWindow?.webContents.send('ssh:cwd', payload));
   sshManager.on('closed', (payload) => {
@@ -394,9 +451,20 @@ function registerIpc(): void {
     serialSessions.delete(payload.sessionId);
     mainWindow?.webContents.send('ssh:closed', payload);
   });
+  localTerminalManager.on('data', (payload) => mainWindow?.webContents.send('ssh:data', payload));
+  localTerminalManager.on('cwd', (payload) => mainWindow?.webContents.send('ssh:cwd', payload));
+  localTerminalManager.on('closed', (payload) => {
+    localSessions.delete(payload.sessionId);
+    sessionFileProtocol.delete(payload.sessionId);
+    localFileManager.clearSession(payload.sessionId);
+    mainWindow?.webContents.send('ssh:closed', payload);
+  });
   sshManager.on('transfer', (payload) => mainWindow?.webContents.send('sftp:transfer', { ...payload, protocol: 'sftp' }));
   scpManager.on('transfer', (payload) => mainWindow?.webContents.send('sftp:transfer', { ...payload, protocol: 'scp' }));
   ftpManager.on('transfer', (payload) => mainWindow?.webContents.send('sftp:transfer', { ...payload, protocol: 'ftp' }));
+  localFileManager.on('transfer', (payload) =>
+    mainWindow?.webContents.send('sftp:transfer', { ...payload, protocol: 'local' })
+  );
 }
 
 app.whenReady().then(() => {
@@ -413,11 +481,13 @@ app.on('before-quit', () => {
   sshManager.disconnectAll();
   ftpManager.disconnectAll();
   serialManager.disconnectAll();
+  localTerminalManager.disconnectAll();
 });
 
 app.on('window-all-closed', () => {
   sshManager.disconnectAll();
   ftpManager.disconnectAll();
   serialManager.disconnectAll();
+  localTerminalManager.disconnectAll();
   if (process.platform !== 'darwin') app.quit();
 });

@@ -1,5 +1,5 @@
 import React, { useState, useEffect, useCallback } from 'react';
-import { ConnectionType, FileProtocol, HostFolder, PasswordTemplate, SavedHost, SerialPortInfo } from '../types';
+import { ConnectionType, FileProtocol, HostFolder, LocalShellInfo, PasswordTemplate, SavedHost, SerialPortInfo } from '../types';
 import { Cpu, FolderOpen, HardDrive, Loader2, Plus, RefreshCw, Server, Settings, Terminal, X } from 'lucide-react';
 
 const KeyIcon: React.FC<{ className?: string }> = ({ className = 'w-3.5 h-3.5' }) => (
@@ -86,6 +86,24 @@ export const NewSshModal: React.FC<Props> = ({
   const [parity, setParity] = useState<'none' | 'odd' | 'even' | 'mark' | 'space'>('none');
   const [flowControl, setFlowControl] = useState<'none' | 'rtscts' | 'xonxoff' | 'both'>('none');
 
+  // Local terminal fields
+  const [localShells, setLocalShells] = useState<LocalShellInfo[]>([]);
+  const [loadingShells, setLoadingShells] = useState(false);
+  const [localShell, setLocalShell] = useState('');
+  const [localCwd, setLocalCwd] = useState('');
+
+  const loadLocalShells = useCallback(async () => {
+    setLoadingShells(true);
+    try {
+      const list = await window.aiterm.localListShells();
+      setLocalShells(Array.isArray(list) ? list : []);
+    } catch {
+      setLocalShells([]);
+    } finally {
+      setLoadingShells(false);
+    }
+  }, []);
+
   const refreshSerialPorts = useCallback(async (autoPickFirst = false) => {
     setLoadingPorts(true);
     try {
@@ -107,11 +125,14 @@ export const NewSshModal: React.FC<Props> = ({
       setSavingTplOpen(false);
       setQuickTplName('');
       if (initialHost) {
-        const ct: ConnectionType = initialHost.connectionType === 'serial' ? 'serial' : 'ssh';
+        const ct: ConnectionType =
+          initialHost.connectionType === 'serial' ? 'serial' : initialHost.connectionType === 'local' ? 'local' : 'ssh';
         setConnType(ct);
         setName(initialHost.name);
         setHost(initialHost.host);
         setPort(String(initialHost.port || 22));
+        setLocalShell(initialHost.localShell || '');
+        setLocalCwd(initialHost.localCwd || '');
         setConnectTimeoutSec(String(initialHost.connectTimeoutSec || 60));
         setAutoReconnectSec(
           String(
@@ -139,8 +160,11 @@ export const NewSshModal: React.FC<Props> = ({
         setFlowControl(initialHost.flowControl || 'none');
         setFolderId(initialHost.folderId || '');
         if (ct === 'serial') refreshSerialPorts(false);
+        if (ct === 'local') loadLocalShells();
       } else {
         setConnType(defaultConnectionType);
+        setLocalShell('');
+        setLocalCwd('');
         setName('');
         setHost('');
         setPort('22');
@@ -165,13 +189,30 @@ export const NewSshModal: React.FC<Props> = ({
         setFlowControl('none');
         setFolderId(defaultFolderId || '');
         if (defaultConnectionType === 'serial') refreshSerialPorts(true);
+        if (defaultConnectionType === 'local') loadLocalShells();
       }
     }
-  }, [open, initialHost, defaultFolderId, defaultConnectionType, defaultAutoReconnectSec, refreshSerialPorts]);
+  }, [open, initialHost, defaultFolderId, defaultConnectionType, defaultAutoReconnectSec, refreshSerialPorts, loadLocalShells]);
 
   if (!open) return null;
 
   const buildHostItem = (): SavedHost => {
+    if (connType === 'local') {
+      return {
+        id: initialHost?.id || `local-${Date.now()}`,
+        name: name.trim() || '本机终端',
+        connectionType: 'local',
+        host: 'localhost',
+        port: 0,
+        username: '',
+        authType: 'password',
+        localShell: localShell.trim(),
+        localCwd: localCwd.trim(),
+        folderId: folderId || null,
+        fileProtocol: 'local',
+        deleted: false
+      };
+    }
     if (connType === 'serial') {
       const rawPort = serialPort.trim();
       const cleanPort = isMac ? rawPort : rawPort.toUpperCase() || 'COM1';
@@ -226,7 +267,21 @@ export const NewSshModal: React.FC<Props> = ({
     };
   };
 
-  const canSubmit = connType === 'serial' ? Boolean(serialPort.trim()) : Boolean(host.trim() && username.trim());
+  const canSubmit =
+    connType === 'local'
+      ? true
+      : connType === 'serial'
+        ? Boolean(serialPort.trim())
+        : Boolean(host.trim() && username.trim());
+
+  const handlePickCwd = async () => {
+    try {
+      const p = await window.aiterm.pickFolder('选择初始目录');
+      if (p) setLocalCwd(p);
+    } catch {
+      /* ignore */
+    }
+  };
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -288,10 +343,18 @@ export const NewSshModal: React.FC<Props> = ({
         <div className="px-5 py-3.5 border-b border-[#26282e] flex items-center justify-between">
           <div>
             <h2 className="text-[13px] font-semibold text-[#eceef1]">
-              {editOnly ? `编辑连接配置 · ${initialHost?.name || ''}` : initialHost ? `连接 · ${initialHost.name}` : '新建会话连接'}
+              {editOnly
+                ? `编辑连接配置 · ${initialHost?.name || ''}`
+                : initialHost
+                  ? `${connType === 'local' ? '打开' : '连接'} · ${initialHost.name}`
+                  : connType === 'local'
+                    ? '新建本机终端'
+                    : '新建会话连接'}
             </h2>
             <p className="text-[11px] text-[#7a808c] mt-0.5">
-              {isMac ? '支持 SSH 远程主机（SFTP/SCP/FTP）与本地串口调试 (/dev/cu.*)' : '支持 SSH 远程主机（SFTP/SCP/FTP）与本地 COM 串口调试'}
+              {isMac
+                ? '支持 SSH 远程主机（SFTP/SCP/FTP）、本机终端与本地串口调试 (/dev/cu.*)'
+                : '支持 SSH 远程主机（SFTP/SCP/FTP）、本机终端与本地 COM 串口调试'}
             </p>
           </div>
           <button
@@ -307,7 +370,7 @@ export const NewSshModal: React.FC<Props> = ({
           {/* Connection Type Switcher: SSH vs Serial */}
           <div>
             <label className="block text-[#9a9fa8] mb-1.5 font-medium">连接方式</label>
-            <div className="grid grid-cols-2 gap-2">
+            <div className="grid grid-cols-3 gap-2">
               <button
                 type="button"
                 onClick={() => setConnType('ssh')}
@@ -343,6 +406,26 @@ export const NewSshModal: React.FC<Props> = ({
                   </div>
                 </div>
               </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setConnType('local');
+                  loadLocalShells();
+                }}
+                className={`flex items-center gap-2.5 px-3 py-2 rounded-lg border text-left transition-colors ${
+                  connType === 'local'
+                    ? 'border-[#4ade80] bg-[#4ade80]/12 text-[#eceef1]'
+                    : 'border-[#26282e] bg-[#101114] text-[#9a9fa8] hover:border-[#353842] hover:text-[#eceef1]'
+                }`}
+              >
+                <Terminal className={`w-4 h-4 shrink-0 ${connType === 'local' ? 'text-[#4ade80]' : 'text-[#636873]'}`} />
+                <div className="min-w-0">
+                  <div className="font-medium text-xs">本机终端 Local</div>
+                  <div className="text-[10px] text-[#7a808c] truncate">
+                    {isMac ? 'zsh / bash · 本地 Shell' : 'PowerShell / CMD'}
+                  </div>
+                </div>
+              </button>
             </div>
           </div>
 
@@ -354,7 +437,7 @@ export const NewSshModal: React.FC<Props> = ({
                 type="text"
                 value={name}
                 onChange={(e) => setName(e.target.value)}
-                placeholder={connType === 'serial' ? '例如：RK3568 调试串口' : '例如：Linux 开发机'}
+                placeholder={connType === 'serial' ? '例如：RK3568 调试串口' : connType === 'local' ? '本机终端' : '例如：Linux 开发机'}
                 className="w-full px-3 py-2 rounded-lg bg-[#101114] border border-[#26282e] outline-none focus:border-[#3b82f6] text-[#eceef1] placeholder:text-[#555a66] transition-colors"
               />
             </div>
@@ -379,7 +462,63 @@ export const NewSshModal: React.FC<Props> = ({
             )}
           </div>
 
-          {connType === 'serial' ? (
+          {connType === 'local' ? (
+            /* ===== LOCAL TERMINAL CONFIGURATION ===== */
+            <div className="space-y-3 pt-1">
+              <div>
+                <div className="flex items-center justify-between mb-1.5">
+                  <label className="text-[#9a9fa8] font-medium">Shell</label>
+                  <button
+                    type="button"
+                    onClick={loadLocalShells}
+                    className="text-[11px] text-[#60a5fa] hover:underline flex items-center gap-1"
+                  >
+                    <RefreshCw className={`w-3 h-3 ${loadingShells ? 'animate-spin' : ''}`} />
+                    <span>{loadingShells ? '扫描中...' : '刷新'}</span>
+                  </button>
+                </div>
+                <select
+                  value={localShell}
+                  onChange={(e) => setLocalShell(e.target.value)}
+                  className="w-full px-3 py-2 rounded-lg bg-[#101114] border border-[#26282e] outline-none focus:border-[#4ade80] text-[#eceef1]"
+                >
+                  <option value="">默认 Shell (自动)</option>
+                  {localShell && !localShells.some((sh) => sh.path === localShell) && (
+                    <option value={localShell}>{localShell}</option>
+                  )}
+                  {localShells.map((sh) => (
+                    <option key={sh.id + sh.path} value={sh.path}>
+                      {sh.name} — {sh.path}
+                      {sh.isDefault ? ' (系统默认)' : ''}
+                    </option>
+                  ))}
+                </select>
+              </div>
+              <div>
+                <label className="block text-[#9a9fa8] mb-1.5 font-medium">初始目录</label>
+                <div className="flex gap-1.5">
+                  <input
+                    type="text"
+                    value={localCwd}
+                    onChange={(e) => setLocalCwd(e.target.value)}
+                    placeholder="默认：用户主目录 (~)"
+                    className="flex-1 min-w-0 px-3 py-2 rounded-lg bg-[#101114] border border-[#26282e] outline-none focus:border-[#4ade80] font-mono text-[#eceef1] placeholder:text-[#555a66]"
+                  />
+                  <button
+                    type="button"
+                    onClick={handlePickCwd}
+                    className="px-2.5 rounded-lg border border-[#26282e] bg-[#22242a] hover:border-[#4ade80] text-[#9a9fa8] hover:text-[#eceef1] flex items-center gap-1.5 shrink-0"
+                  >
+                    <FolderOpen className="w-4 h-4" />
+                    <span>选择文件夹</span>
+                  </button>
+                </div>
+              </div>
+              <p className="text-[11px] text-[#636873]">
+                本机终端直接在本机启动真实 PTY，无需账号密码；左侧文件树将显示本机文件系统。
+              </p>
+            </div>
+          ) : connType === 'serial' ? (
             /* ===== SERIAL PORT CONFIGURATION (Xshell-complete) ===== */
             <div className="space-y-3 pt-1">
               <div>
@@ -941,7 +1080,11 @@ export const NewSshModal: React.FC<Props> = ({
             type="submit"
             disabled={connecting || !canSubmit}
             className={`px-4 py-1.5 rounded-lg text-white text-xs font-medium flex items-center gap-1.5 transition-colors disabled:opacity-50 ${
-              connType === 'serial' ? 'bg-[#9333ea] hover:bg-[#7e22ce]' : 'bg-[#3b82f6] hover:bg-[#2563eb]'
+              connType === 'serial'
+                ? 'bg-[#9333ea] hover:bg-[#7e22ce]'
+                : connType === 'local'
+                  ? 'bg-[#16a34a] hover:bg-[#15803d]'
+                  : 'bg-[#3b82f6] hover:bg-[#2563eb]'
             }`}
           >
             {connecting && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
@@ -949,10 +1092,12 @@ export const NewSshModal: React.FC<Props> = ({
               {editOnly
                 ? '保存修改'
                 : connecting
-                  ? '正在连接...'
+                  ? connType === 'local' ? '正在启动...' : '正在连接...'
                   : connType === 'serial'
                     ? '打开串口终端'
-                    : '连接并打开终端'}
+                    : connType === 'local'
+                      ? '打开本机终端'
+                      : '连接并打开终端'}
             </span>
           </button>
         </div>

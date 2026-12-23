@@ -64,6 +64,10 @@
       {
         from: "build/bin/serial-bridge-darwin",
         to: "bin/serial-bridge-darwin"
+      },
+      {
+        from: "build/bin/pty-bridge-darwin",
+        to: "bin/pty-bridge-darwin"
       }
     ]
   },

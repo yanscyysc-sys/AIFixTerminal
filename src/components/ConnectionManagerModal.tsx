@@ -55,6 +55,11 @@ interface RenameState {
   value: string;
 }
 
+const localHostSummary = (h: SavedHost): string => {
+  const shell = h.localShell ? h.localShell.split(/[\\/]/).filter(Boolean).pop() || '默认 Shell' : '默认 Shell';
+  return `${shell} · ${h.localCwd || '~'}`;
+};
+
 export const ConnectionManagerModal: React.FC<Props> = ({
   open,
   hosts,
@@ -112,13 +117,21 @@ export const ConnectionManagerModal: React.FC<Props> = ({
     const list = hosts.filter((h) => {
       if (!showDeleted && h.deleted) return false;
       const isSerial = h.connectionType === 'serial';
+      const isLocal = h.connectionType === 'local';
       if (protoFilter === 'serial' && !isSerial) return false;
-      if (protoFilter !== 'all' && protoFilter !== 'serial' && (isSerial || (h.fileProtocol || 'sftp') !== protoFilter)) {
+      if (protoFilter === 'local' && !isLocal) return false;
+      if (
+        protoFilter !== 'all' &&
+        protoFilter !== 'serial' &&
+        protoFilter !== 'local' &&
+        (isSerial || isLocal || (h.fileProtocol || 'sftp') !== protoFilter)
+      ) {
         return false;
       }
       if (!q) return true;
       return (
         h.name.toLowerCase().includes(q) ||
+        (isLocal && `${h.localShell || ''} ${h.localCwd || ''}`.toLowerCase().includes(q)) ||
         h.host.toLowerCase().includes(q) ||
         String(h.port).includes(q) ||
         h.username.toLowerCase().includes(q)
@@ -315,7 +328,8 @@ export const ConnectionManagerModal: React.FC<Props> = ({
     const isSel = selectedId === h.id;
     const isCut = clipboard?.mode === 'cut' && clipboard.host.id === h.id;
     const isSerial = h.connectionType === 'serial';
-    const proto = isSerial ? 'SERIAL' : (h.fileProtocol || 'sftp').toUpperCase();
+    const isLocal = h.connectionType === 'local';
+    const proto = isSerial ? 'SERIAL' : isLocal ? 'LOCAL' : (h.fileProtocol || 'sftp').toUpperCase();
     return (
       <div
         key={h.id}
@@ -340,6 +354,8 @@ export const ConnectionManagerModal: React.FC<Props> = ({
           <span className="w-4 h-4 rounded bg-[#1b1c20] border border-[#2a2c34] flex items-center justify-center shrink-0">
             {isSerial ? (
               <Cpu className="w-2.5 h-2.5 text-[#c084fc]" />
+            ) : isLocal ? (
+              <Terminal className="w-2.5 h-2.5 text-[#86efac]" />
             ) : (
               <Terminal className="w-2.5 h-2.5 text-[#34d399]" />
             )}
@@ -350,10 +366,10 @@ export const ConnectionManagerModal: React.FC<Props> = ({
           )}
         </div>
         <div className="col-span-3 font-mono text-[11.5px] text-[#9a9fa8] truncate pr-2">
-          {isSerial ? h.serialPort || h.host : h.host}
+          {isSerial ? h.serialPort || h.host : isLocal ? localHostSummary(h) : h.host}
         </div>
         <div className="col-span-1 font-mono text-[11.5px] text-[#7a808c] tabular-nums">
-          {isSerial ? h.baudRate || 115200 : h.port}
+          {isSerial ? h.baudRate || 115200 : isLocal ? '—' : h.port}
         </div>
         <div className="col-span-2 font-mono text-[11.5px] text-[#9a9fa8] truncate">{h.username}</div>
         <div className="col-span-2 flex items-center justify-end gap-1.5">
@@ -361,7 +377,9 @@ export const ConnectionManagerModal: React.FC<Props> = ({
             className={`px-1.5 py-0.5 rounded text-[10px] font-mono border ${
               isSerial
                 ? 'bg-[#c084fc]/15 border-[#c084fc]/40 text-[#d8b4fe]'
-                : proto === 'FTP'
+                : isLocal
+                  ? 'bg-[#86efac]/12 border-[#86efac]/35 text-[#86efac]'
+                  : proto === 'FTP'
                   ? 'bg-[#f59e0b]/12 border-[#f59e0b]/35 text-[#fbbf24]'
                   : proto === 'SCP'
                     ? 'bg-[#3b82f6]/12 border-[#3b82f6]/35 text-[#60a5fa]'
@@ -484,6 +502,7 @@ export const ConnectionManagerModal: React.FC<Props> = ({
               <option value="scp">SCP</option>
               <option value="ftp">FTP</option>
               <option value="serial">串口 (COM)</option>
+              <option value="local">本机终端 (LOCAL)</option>
             </select>
           </div>
         </div>
@@ -808,6 +827,16 @@ export const ConnectionManagerModal: React.FC<Props> = ({
                   className="w-full text-left px-3 py-1.5 hover:bg-[#22242a] text-[#d8b4fe]"
                 >
                   新建串口连接
+                </button>
+                <button
+                  onClick={() => {
+                    const fid = ctxMenu.kind === 'folder' ? ctxMenu.folder?.id : ctxMenu.host?.folderId || null;
+                    setCtxMenu(null);
+                    onCreateHost(fid, 'local');
+                  }}
+                  className="w-full text-left px-3 py-1.5 hover:bg-[#22242a] text-[#86efac]"
+                >
+                  新建本机终端
                 </button>
                 <button
                   onClick={() => {
