@@ -14,6 +14,7 @@ import {
 } from '../types';
 import { BUILTIN_COMMANDS } from '../data/builtinCommands';
 import { CommandToolFloat } from './CommandToolFloat';
+import { isQuickCommandShortcut } from './QuickCommandPicker';
 import { enhancePlainTerminalOutput } from '../utils/terminalColorizer';
 import {
   Clock,
@@ -37,6 +38,7 @@ export interface TerminalPaneHandle {
   clearBuffer: (sessionId?: string) => void;
   writeLocal: (sessionId: string, data: string) => void;
   getBufferText: (sessionId?: string) => string;
+  focus: () => void;
 }
 
 interface SuggestItem {
@@ -919,9 +921,17 @@ export const TerminalPane = forwardRef<TerminalPaneHandle, Props>(({
       openSearch: openSearchBar,
       clearBuffer: handleClearTerminalBuffer,
       writeLocal: writeLocalToTerminal,
-      getBufferText: getTerminalBufferText
+      getBufferText: getTerminalBufferText,
+      focus: focusActiveTerminal
     }),
-    [handleSaveTerminalOutput, openSearchBar, handleClearTerminalBuffer, writeLocalToTerminal, getTerminalBufferText]
+    [
+      handleSaveTerminalOutput,
+      openSearchBar,
+      handleClearTerminalBuffer,
+      writeLocalToTerminal,
+      getTerminalBufferText,
+      focusActiveTerminal
+    ]
   );
 
   // Reset transient overlays when switching or closing active session
@@ -991,6 +1001,12 @@ export const TerminalPane = forwardRef<TerminalPaneHandle, Props>(({
       term.attachCustomKeyEventHandler((e: KeyboardEvent) => {
         // Never interfere during IME composition (Chinese Pinyin candidate window)
         if (e.isComposing || e.keyCode === 229) return true;
+
+        // Global quick command picker shortcut (handled by window capture listener in App.tsx)
+        // Return false here so xterm never sends stray Esc+Space / Space to the remote PTY.
+        if (isQuickCommandShortcut(e, window.aiterm?.platform || '')) {
+          return false;
+        }
 
         const isCtrl = (e.ctrlKey || e.metaKey) && !e.altKey;
         const lowerKey = (e.key || '').toLowerCase();

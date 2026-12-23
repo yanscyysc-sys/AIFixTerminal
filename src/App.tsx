@@ -21,6 +21,7 @@ import { SftpSidebar } from './components/SftpSidebar';
 import { HostsPanel } from './components/HostsPanel';
 import { TransfersPanel } from './components/TransfersPanel';
 import { SnippetsPanel } from './components/SnippetsPanel';
+import { QuickCommandPicker, isQuickCommandShortcut } from './components/QuickCommandPicker';
 import { MonacoEditorPane } from './components/MonacoEditorPane';
 import { TerminalPane, TerminalPaneHandle } from './components/TerminalPane';
 import { MonitorSidebar } from './components/MonitorSidebar';
@@ -133,6 +134,7 @@ export default function App() {
   activeSessionIdRef.current = activeSessionId;
   const [cmdToolOpen, setCmdToolOpen] = useState(false);
   const [cmdToolTab, setCmdToolTab] = useState<'input' | 'saved'>('input');
+  const [quickPickerOpen, setQuickPickerOpen] = useState(false);
   const [externalFill, setExternalFill] = useState<{ text: string; seq: number } | null>(null);
   const [toasts, setToasts] = useState<ToastItem[]>([]);
 
@@ -143,6 +145,31 @@ export default function App() {
       setToasts((prev) => prev.filter((t) => t.id !== id));
     }, 3000);
   }, []);
+
+  // Global shortcut to open Quick Command Picker:
+  // Windows/Linux: Alt + Space | macOS: Cmd + Shift + P
+  useEffect(() => {
+    const platform = window.aiterm?.platform || '';
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (!isQuickCommandShortcut(e, platform)) return;
+      if (e.repeat) {
+        e.preventDefault();
+        e.stopPropagation();
+        return;
+      }
+      if (apiModalOpen || connManagerOpen || sshModalOpen || procModalOpen) return;
+      e.preventDefault();
+      e.stopPropagation();
+      setQuickPickerOpen((open) => {
+        if (open) {
+          requestAnimationFrame(() => terminalRef.current?.focus());
+        }
+        return !open;
+      });
+    };
+    window.addEventListener('keydown', onKeyDown, true);
+    return () => window.removeEventListener('keydown', onKeyDown, true);
+  }, [apiModalOpen, connManagerOpen, sshModalOpen, procModalOpen]);
 
   const activeSession = sessions.find((s) => s.id === activeSessionId) || null;
   const activeSessionFiles = openFiles.filter((f) => f.sessionId === activeSessionId);
@@ -1283,7 +1310,7 @@ export default function App() {
               onRestartSession={handleRestartSession}
               onCloseSession={handleCloseSession}
               onEditSessionConfig={handleEditSessionConfig}
-              hasOpenModal={apiModalOpen || connManagerOpen || sshModalOpen || procModalOpen}
+              hasOpenModal={apiModalOpen || connManagerOpen || sshModalOpen || procModalOpen || quickPickerOpen}
               onToast={toast}
               externalFillText={externalFill}
             />
@@ -1466,6 +1493,34 @@ export default function App() {
         sessionId={activeSession?.connected ? activeSession.id : null}
         onClose={() => setProcModalOpen(false)}
         onToast={toast}
+      />
+
+      <QuickCommandPicker
+        open={quickPickerOpen}
+        commands={config.quickCommands}
+        onClose={() => {
+          setQuickPickerOpen(false);
+          requestAnimationFrame(() => terminalRef.current?.focus());
+        }}
+        onRunCommand={async (qc: QuickCommand) => {
+          if (!activeSession?.connected) {
+            toast('请先连接 SSH 服务器', 'warning');
+            return;
+          }
+          window.aiterm.sshWrite(activeSession.id, qc.cmd + '\r');
+          const updated = await window.aiterm.addCommandHistory(qc.cmd, qc.desc ? `${qc.name}：${qc.desc}` : qc.name);
+          setConfig((prev) => ({ ...prev, cmdHistory: updated }));
+          toast(`已执行：${qc.name}`, 'success');
+          setTimeout(() => setSftpRefreshSignal((n) => n + 1), 650);
+          requestAnimationFrame(() => terminalRef.current?.focus());
+        }}
+        onFillCommand={(cmd) => {
+          setExternalFill({ text: cmd, seq: Date.now() });
+        }}
+        onOpenManage={() => {
+          setCmdToolTab('saved');
+          setCmdToolOpen(true);
+        }}
       />
 
       {/* 5. Toasts */}
