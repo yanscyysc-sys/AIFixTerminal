@@ -54,15 +54,22 @@ function formatSize(bytes: number): string {
   return `${bytes}B`;
 }
 
+const WIN_DRIVE_ROOT_RE = /^[A-Za-z]:\/*$/;
+
+// Handles POSIX paths as well as Windows drive paths in forward-slash form ('C:/Users' -> 'C:/' -> '/').
 function posixParent(p: string): string {
+  if (WIN_DRIVE_ROOT_RE.test(p)) return '/';
   const clean = p.replace(/\/+$/, '');
   if (!clean || clean === '/') return '/';
   const idx = clean.lastIndexOf('/');
-  return idx <= 0 ? '/' : clean.slice(0, idx);
+  if (idx <= 0) return '/';
+  const head = clean.slice(0, idx);
+  return WIN_DRIVE_ROOT_RE.test(head) ? head.replace(/\/*$/, '/') : head;
 }
 
 function posixJoin(dir: string, name: string): string {
   if (!dir || dir === '/') return '/' + name.replace(/^\/+/, '');
+  if (WIN_DRIVE_ROOT_RE.test(dir)) return dir.replace(/\/*$/, '/') + name.replace(/^\/+/, '');
   return dir.replace(/\/+$/, '') + '/' + name.replace(/^\/+/, '');
 }
 
@@ -109,6 +116,8 @@ export const SftpSidebar: React.FC<Props> = ({
   const autoExpandTimerRef = useRef<number | null>(null);
   const autoExpandPathRef = useRef<string | null>(null);
   const isSerial = session?.connectionType === 'serial';
+  const isLocal = session?.connectionType === 'local';
+  const isWinLocal = isLocal && window.aiterm?.platform === 'win32';
 
   onDirEntriesLoadedRef.current = onDirEntriesLoaded;
   onToastRef.current = onToast;
@@ -119,7 +128,9 @@ export const SftpSidebar: React.FC<Props> = ({
 
   const protoLabel = isSerial
     ? 'SERIAL'
-    : session?.fileProtocol === 'ftp'
+    : isLocal
+      ? 'LOCAL'
+      : session?.fileProtocol === 'ftp'
       ? 'FTP'
       : session?.fileProtocol === 'scp'
         ? 'SCP'
@@ -239,7 +250,11 @@ export const SftpSidebar: React.FC<Props> = ({
   }, [resetDragState, clearAutoExpandTimer]);
 
   const navigateTo = (target: string) => {
-    const clean = target.trim() || '/';
+    let clean = target.trim() || '/';
+    if (isLocal) {
+      clean = clean.replace(/\\/g, '/');
+      if (/^[A-Za-z]:$/.test(clean)) clean += '/';
+    }
     setRootPath(clean);
     setPathInput(clean);
     setExpanded(new Set([clean]));
@@ -360,7 +375,8 @@ export const SftpSidebar: React.FC<Props> = ({
     if (!uploadConfirm || !session?.connected) return;
     const raw = uploadTargetInput.trim();
     if (!raw) return;
-    const cleanTargetDir = raw.replace(/\/+$/, '') || '/';
+    let cleanTargetDir = raw.replace(/\\/g, '/').replace(/\/+$/, '') || '/';
+    if (/^[A-Za-z]:$/.test(cleanTargetDir)) cleanTargetDir += '/';
     const files = [...uploadConfirm.files];
     const sid = session.id;
     // Immediately close modal so foreground UI is NEVER blocked during upload!
@@ -784,14 +800,14 @@ export const SftpSidebar: React.FC<Props> = ({
           </button>
           <button
             onClick={() => handleNewFile(rootPath)}
-            title="新建远程文件"
+            title={isLocal ? '新建文件' : '新建远程文件'}
             className="w-6 h-6 rounded hover:bg-[#22242a] text-[#7a808c] hover:text-[#eceef1] flex items-center justify-center"
           >
             <FilePlus className="w-3.5 h-3.5" />
           </button>
           <button
             onClick={() => handleNewFolder(rootPath)}
-            title="新建远程文件夹"
+            title={isLocal ? '新建文件夹' : '新建远程文件夹'}
             className="w-6 h-6 rounded hover:bg-[#22242a] text-[#7a808c] hover:text-[#eceef1] flex items-center justify-center"
           >
             <FolderPlus className="w-3.5 h-3.5" />
@@ -822,7 +838,7 @@ export const SftpSidebar: React.FC<Props> = ({
           onKeyDown={(e) => {
             if (e.key === 'Enter') navigateTo(pathInput);
           }}
-          title="直接输入绝对路径按 Enter 跳转"
+          title={isLocal ? '直接输入绝对路径（如 /Users/me 或 C:/Users/me）按 Enter 跳转' : '直接输入绝对路径按 Enter 跳转'}
           className="flex-1 min-w-0 bg-transparent border-0 outline-none text-xs font-mono text-[#d4d7de]"
         />
       </div>
@@ -886,7 +902,7 @@ export const SftpSidebar: React.FC<Props> = ({
       >
         {!session || !session.connected ? (
           <div className="text-xs text-[#636873] text-center px-5 py-12 leading-relaxed">
-            连接服务器后即可通过 SFTP / SCP / FTP 浏览、上传并在线编辑远程文件
+            {isLocal ? '本机终端连接后即可浏览、上传并在线编辑本地文件' : '连接服务器后即可通过 SFTP / SCP / FTP 浏览、上传并在线编辑远程文件'}
           </div>
         ) : isSerial ? (
           <div className="text-xs text-[#7a808c] text-center px-5 py-12 space-y-2 leading-relaxed">
@@ -974,7 +990,7 @@ export const SftpSidebar: React.FC<Props> = ({
             onClick={() => handleContextAction('copypath', ctxMenu.entry)}
             className="w-full text-left px-3 py-1.5 hover:bg-[#22242a]"
           >
-            复制完整远程路径
+            {isLocal ? '复制完整路径' : '复制完整远程路径'}
           </button>
           <div className="my-1 border-t border-[#26282e]" />
           <button
@@ -1010,12 +1026,14 @@ export const SftpSidebar: React.FC<Props> = ({
           >
             重命名
           </button>
-          <button
-            onClick={() => handleContextAction('chmod', ctxMenu.entry)}
-            className="w-full text-left px-3 py-1.5 hover:bg-[#22242a]"
-          >
-            修改权限 (chmod)
-          </button>
+          {!isWinLocal && (
+            <button
+              onClick={() => handleContextAction('chmod', ctxMenu.entry)}
+              className="w-full text-left px-3 py-1.5 hover:bg-[#22242a]"
+            >
+              修改权限 (chmod)
+            </button>
+          )}
           <button
             onClick={() => handleContextAction('delete', ctxMenu.entry)}
             className="w-full text-left px-3 py-1.5 hover:bg-[#ef4444]/15 text-[#f87171]"

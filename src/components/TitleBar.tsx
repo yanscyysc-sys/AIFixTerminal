@@ -12,6 +12,7 @@ import {
   Search,
   Sparkles,
   Square,
+  Terminal,
   Trash2,
   X
 } from 'lucide-react';
@@ -30,6 +31,7 @@ interface Props {
   onClearSession: (id: string) => void;
   onOpenConnManager: () => void;
   onOpenNewSsh: () => void;
+  onOpenLocalTerminal: () => void;
   onToggleTriggerMode: () => void;
   onOpenApiModal: () => void;
   onToggleMonitor: () => void;
@@ -49,6 +51,7 @@ export const TitleBar: React.FC<Props> = ({
   onClearSession,
   onOpenConnManager,
   onOpenNewSsh,
+  onOpenLocalTerminal,
   onToggleTriggerMode,
   onOpenApiModal,
   onToggleMonitor
@@ -264,7 +267,9 @@ export const TitleBar: React.FC<Props> = ({
                         });
                       }}
                       title={
-                        s.connectionType === 'serial'
+                        s.connectionType === 'local'
+                          ? `本机终端 · ${(s.localConfig?.shell || '').split(/[\\/]/).pop() || 'shell'} · ${s.cwd} — 右键可复制会话、保存输出或搜索`
+                          : s.connectionType === 'serial'
                           ? `${s.name} (${s.host} · ${s.port} bps) — 右键可复制会话、保存输出或搜索`
                           : `${s.name} (${s.username}@${s.host}:${s.port}) — 右键可复制会话、保存输出或搜索`
                       }
@@ -275,7 +280,8 @@ export const TitleBar: React.FC<Props> = ({
                       }`}
                     >
                       {renderStatusDot(status)}
-                      <span className="truncate">{s.name}</span>
+                      {s.connectionType === 'local' && <Terminal className="w-3 h-3 text-[#86efac] shrink-0" />}
+<span className="truncate">{s.name}</span>
                       {status === 'connecting' && (
                         <span className="text-[10px] font-medium text-[#60a5fa] bg-[#3b82f6]/15 px-1 py-0.2 rounded shrink-0">
                           连接中
@@ -322,6 +328,15 @@ export const TitleBar: React.FC<Props> = ({
             className="w-6 h-6 rounded-md hover:bg-[#22242a] text-[#8e939e] hover:text-[#eceef1] flex items-center justify-center shrink-0 transition-colors app-no-drag"
           >
             <Plus className="w-3.5 h-3.5" />
+          </button>
+
+          <button
+            onClick={onOpenLocalTerminal}
+            title="打开本机终端"
+            data-testid="titlebar-open-local-terminal"
+            className="w-6 h-6 rounded-md hover:bg-[#22242a] text-[#86efac] hover:text-[#bbf7d0] flex items-center justify-center shrink-0 transition-colors app-no-drag"
+          >
+            <Terminal className="w-3.5 h-3.5" />
           </button>
 
           {scrollState.overflowing && (
@@ -443,7 +458,8 @@ export const TitleBar: React.FC<Props> = ({
               >
                 <div className="flex items-center gap-2 min-w-0">
                   {renderStatusDot(status)}
-                  <span className="truncate">{s.name}</span>
+                  {s.connectionType === 'local' && <Terminal className="w-3 h-3 text-[#86efac] shrink-0" />}
+<span className="truncate">{s.name}</span>
                   {status === 'connecting' && (
                     <span className="text-[10px] text-[#60a5fa] shrink-0">连接中</span>
                   )}

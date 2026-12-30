@@ -43,6 +43,10 @@ const api = {
     ipcRenderer.invoke('dialog:saveJsonFile', { defaultName, content }),
   pickJsonFile: () => ipcRenderer.invoke('dialog:pickJsonFile'),
   pickBackgroundImage: () => ipcRenderer.invoke('dialog:pickBackgroundImage'),
+  pickFolder: (title?: string) => ipcRenderer.invoke('dialog:pickFolder', title),
+  localListShells: () => ipcRenderer.invoke('local:listShells'),
+  localHomeDir: () => ipcRenderer.invoke('local:homeDir'),
+  localConnect: (opts: any) => ipcRenderer.invoke('local:connect', opts),
   traceroute: (host: string) => ipcRenderer.invoke('net:traceroute', host),
 
   // SSH & Serial sessions
